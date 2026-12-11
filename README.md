@@ -396,7 +396,9 @@ it) and press the learn key: `Option+Shift+L` (macOS), `Ctrl+Alt+Space`
 (Windows), or a key bound to `localflow learn` (Linux). The words you changed
 ("Claw" to "Claude", "omar key" to "Omarchy") are saved to your vocabulary,
 `~/.config/localflow/words.txt` (`%APPDATA%\localflow\words.txt` on Windows),
-as `Claude: often heard as "Claw"`, and from then on it's spelled right. It
+as `Claude: often heard as "Claw"`, and from then on it's spelled right. In
+a terminal on Windows, copy the fixed sentence first: localflow doesn't press
+a copy key there, since Ctrl+C would stop what's running. It
 compares your fix with the last dictation, which is kept on your machine,
 readable only by you. Nothing is logged.
 
