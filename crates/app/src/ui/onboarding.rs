@@ -165,7 +165,7 @@ const MODEL_KEY: &str = "cleanup-model";
 const TEST_KEY: &str = "cleanup-test";
 
 /// This build runs the models on a GPU (Metal, or Vulkan when built with it;
-/// the Windows build is CPU only for now).
+/// the Linux and Windows installers are).
 const GPU_BUILD: bool = cfg!(any(target_os = "macos", feature = "vulkan"));
 
 /// The cleanup model's download: a bar, what it is, how far.

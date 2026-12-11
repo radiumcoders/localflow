@@ -160,7 +160,7 @@ impl Dictation {
             Some(gpu) => format!("the GPU ({})", gpu.name),
             None => "the CPU".into(),
         };
-        info(format_args!("{secs:.1}s of audio: transcribed on {device}"));
+        info(format_args!("speech to text on {device}"));
         if heard.text.trim().is_empty() {
             info(format_args!("{secs:.1}s of audio, nothing heard"));
             return message("Nothing heard", 1600);
