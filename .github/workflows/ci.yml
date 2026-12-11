@@ -8,14 +8,17 @@ name: ci
 #
 # Once per change: a pull request's pushes run as the pull request only (not
 # also as branch pushes), a newer push cancels the run it replaces, and
-# changes to the docs or the video alone don't run it.
+# changes to the docs or the video alone don't run it (the third-party
+# notices do: the licenses job checks them). On master a run isn't cancelled,
+# but GitHub keeps only the newest one waiting: with pushes in quick
+# succession, the ones in between are skipped.
 
 on:
   push:
     branches: [master]
-    paths-ignore: ['**.md', 'video/**']
+    paths: ['**', '!**.md', '!video/**', 'THIRD_PARTY_LICENSES.md']
   pull_request:
-    paths-ignore: ['**.md', 'video/**']
+    paths: ['**', '!**.md', '!video/**', 'THIRD_PARTY_LICENSES.md']
   workflow_dispatch:
 
 concurrency:

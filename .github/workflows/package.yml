@@ -22,8 +22,11 @@ on:
       - crates/*/Cargo.toml
       - crates/llm/native/**
       - crates/llm/llama.cpp
+      - .gitmodules
       - Cargo.toml
       - Cargo.lock
+      - about.toml
+      - about.hbs
   workflow_dispatch:
 
 concurrency:
