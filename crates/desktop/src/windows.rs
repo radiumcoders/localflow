@@ -1,8 +1,6 @@
-//! Windows: the focused window, the clipboard and paste keys, the keyboard
-//! hook, and the focused text box through UI Automation (its COM interfaces,
-//! called through their vtables).
+//! Windows: the focused window, the clipboard and paste keys, and the
+//! keyboard hook.
 
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -10,23 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use localflow_core::Part;
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HWND, LPARAM, LRESULT, SysFreeString, WPARAM};
-use windows_sys::Win32::System::Com::{CLSIDFromString, CoCreateInstance, CoInitializeEx};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
-use windows_sys::Win32::System::Variant::{VARIANT, VariantClear};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, keybd_event};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, TranslateMessage,
 };
-use windows_sys::core::GUID;
 
+use crate::handoff;
 use crate::hotkey::HotkeyEvent;
+use crate::paste::Pasted;
 use crate::target::Window;
 
 const CF_UNICODETEXT: u32 = 13;
@@ -132,24 +130,39 @@ pub fn clipboard_get() -> Option<String> {
     }
 }
 
-fn set_data(format: u32, data: &[u8]) -> bool {
+/// `data` in global memory, as the clipboard takes it (null if it can't be had).
+fn global(data: &[u8]) -> HGLOBAL {
     unsafe {
         let mem = GlobalAlloc(0x0002, data.len()); // GMEM_MOVEABLE
         if mem.is_null() {
-            return false;
+            return mem;
         }
         let p = GlobalLock(mem) as *mut u8;
         if p.is_null() {
-            return false;
+            GlobalFree(mem);
+            return std::ptr::null_mut();
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         GlobalUnlock(mem);
+        mem
+    }
+}
+
+fn set_data(format: u32, data: &[u8]) -> bool {
+    let mem = global(data);
+    if mem.is_null() {
+        return false;
+    }
+    unsafe {
         if !open_clipboard() {
             GlobalFree(mem);
             return false;
         }
         EmptyClipboard();
         let ok = !SetClipboardData(format, mem).is_null(); // the clipboard owns `mem` now
+        if !ok {
+            GlobalFree(mem);
+        }
         CloseClipboard();
         ok
     }
@@ -172,20 +185,162 @@ fn set_files(paths: &[&Path]) -> bool {
     set_data(CF_HDROP, &data)
 }
 
-pub fn clipboard_set_file(path: &Path) -> bool {
-    set_files(&[path]) && unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0
+/// The clipboard as it was: each format with its bytes (text, HTML, a
+/// picture as CF_DIB, copied files...), to put back after a paste.
+type Saved = Vec<(u32, Vec<u8>)>;
+
+/// The most a saved clipboard keeps (formats past it are left out).
+const SAVE_LIMIT: usize = 64 << 20;
+
+/// The formats put back after a paste: text, copied files, pictures, HTML
+/// and rich text. Not every format: an app that copies lazily (Excel) makes
+/// each format only when it's read, and reading them all could take seconds.
+/// Handle formats (CF_BITMAP and the like) aren't memory to copy anyway, and
+/// Windows makes CF_BITMAP again from CF_DIB.
+fn kept_format(format: u32) -> bool {
+    // CF_DIB, CF_UNICODETEXT, CF_HDROP, CF_LOCALE, CF_DIBV5
+    if matches!(format, 8 | 13 | 15 | 16 | 17) {
+        return true;
+    }
+    if format < 0xC000 {
+        return false;
+    }
+    let mut name = [0u16; 64];
+    let n = unsafe { GetClipboardFormatNameW(format, name.as_mut_ptr(), name.len() as i32) }.max(0) as usize;
+    matches!(
+        String::from_utf16_lossy(&name[..n]).as_str(),
+        "PNG" | "HTML Format" | "Rich Text Format" | "Shell IDList Array" | "FileNameW" | "Preferred DropEffect"
+    )
 }
 
-/// Press a key, with Ctrl held if `ctrl`.
-fn press(vk: u8, ctrl: bool) {
+/// How long saving the clipboard's other formats may take: a hung app that
+/// copied lazily can't hold up the paste. Its text is saved first, whatever
+/// the time (Office makes HTML and RTF before it, and those can be slow).
+const SAVE_TIME: Duration = Duration::from_millis(500);
+
+/// Formats a password manager adds to a secret it copies, to keep it out of
+/// clipboard history and viewers.
+const SECRET_MARKERS: [&str; 3] =
+    ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore"];
+
+/// The clipboard holds a secret (the clipboard is open).
+fn secret() -> bool {
+    SECRET_MARKERS.iter().any(|name| unsafe {
+        let format = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide(name).as_ptr());
+        format != 0 && IsClipboardFormatAvailable(format) != 0
+    })
+}
+
+/// Everything on the clipboard held in memory (None if it can't be opened).
+/// Nothing for a secret: it isn't kept, written to disk or put back (with
+/// its markers lost, it would land in clipboard history); the password
+/// manager that copied it clears it anyway.
+fn clipboard_save() -> Option<Saved> {
+    if !open_clipboard() {
+        return None;
+    }
+    if secret() {
+        unsafe { CloseClipboard() };
+        return Some(vec![]);
+    }
+    let (mut saved, mut total) = (vec![], 0);
+    let mut keep = |format: u32| unsafe {
+        let handle = GetClipboardData(format);
+        let size = if handle.is_null() { 0 } else { GlobalSize(handle) };
+        if size > 0 && total + size <= SAVE_LIMIT {
+            let p = GlobalLock(handle) as *const u8;
+            if !p.is_null() {
+                saved.push((format, std::slice::from_raw_parts(p, size).to_vec()));
+                total += size;
+                GlobalUnlock(handle);
+            }
+        }
+    };
     unsafe {
-        if ctrl {
-            keybd_event(VK_CONTROL as u8, 0, 0, 0);
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+            keep(CF_UNICODETEXT);
+        }
+        let start = std::time::Instant::now();
+        let mut format = EnumClipboardFormats(0);
+        while format != 0 && start.elapsed() < SAVE_TIME {
+            if format != CF_UNICODETEXT && kept_format(format) {
+                keep(format);
+            }
+            format = EnumClipboardFormats(format);
+        }
+        CloseClipboard();
+    }
+    Some(saved)
+}
+
+/// Put a saved clipboard back (an empty one is left alone: what was pasted
+/// stays, to paste again).
+fn clipboard_restore(saved: &Saved) -> bool {
+    if saved.is_empty() || !open_clipboard() {
+        return false;
+    }
+    unsafe {
+        EmptyClipboard();
+        for (format, data) in saved {
+            let mem = global(data);
+            if !mem.is_null() && SetClipboardData(*format, mem).is_null() {
+                GlobalFree(mem);
+            }
+        }
+        CloseClipboard();
+    }
+    true
+}
+
+/// A saved clipboard as bytes, for the run folder's file (handoff.rs):
+/// each format's number, length and bytes.
+fn encode(saved: &Saved) -> Vec<u8> {
+    let mut out = vec![];
+    for (format, data) in saved {
+        out.extend(format.to_le_bytes());
+        out.extend((data.len() as u64).to_le_bytes());
+        out.extend(data);
+    }
+    out
+}
+
+fn decode(mut bytes: &[u8]) -> Option<Saved> {
+    let mut saved = vec![];
+    while !bytes.is_empty() {
+        let format = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+        let len = usize::try_from(u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?)).ok()?;
+        let data = bytes.get(12..12usize.checked_add(len)?)?;
+        saved.push((format, data.to_vec()));
+        bytes = &bytes[12 + len..];
+    }
+    Some(saved)
+}
+
+/// What's on the clipboard, to tell later whether it changed: its text, or
+/// (none: files, a picture) its sequence number. Compared as text, a
+/// clipboard manager or a remote desktop that takes the same text over
+/// doesn't count as a change.
+fn left() -> Vec<u8> {
+    match clipboard_get() {
+        Some(text) => text.into_bytes(),
+        None => format!("\0{}", sequence()).into_bytes(),
+    }
+}
+
+fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Press a key with `modifiers` held.
+fn press(vk: u8, modifiers: &[u16]) {
+    unsafe {
+        for &m in modifiers {
+            keybd_event(m as u8, 0, 0, 0);
         }
         keybd_event(vk, 0, 0, 0);
         keybd_event(vk, 0, 2, 0); // KEYEVENTF_KEYUP
-        if ctrl {
-            keybd_event(VK_CONTROL as u8, 0, 2, 0);
+        for &m in modifiers.iter().rev() {
+            keybd_event(m as u8, 0, 2, 0);
         }
     }
 }
@@ -194,7 +349,7 @@ pub fn press_key(key: crate::paste::Key) -> bool {
     press(match key {
         crate::paste::Key::Enter => 0x0D, // VK_RETURN
         crate::paste::Key::Escape => VK_ESCAPE as u8,
-    }, false);
+    }, &[]);
     true
 }
 
@@ -214,35 +369,64 @@ fn wait_for_modifiers() {
     }
 }
 
-fn restore_later(old: Option<String>) {
+/// Put the old clipboard back in a second, if the clipboard still holds what
+/// the paste `left` and no newer paste took the restore over (`tracked`:
+/// the run folder's files were written).
+fn restore_later(old: Saved, left_then: Vec<u8>, token: String, tracked: bool) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(1));
-        if let Some(old) = old {
-            clipboard_set(&old);
+        let _lock = handoff::lock();
+        if !tracked || handoff::ours(&token) {
+            if left() == left_then {
+                clipboard_restore(&old);
+            }
+            if tracked {
+                handoff::clear(&token);
+            }
         }
     });
 }
 
-pub fn paste(parts: &[Part]) -> bool {
-    let old = clipboard_get();
+pub fn paste(parts: &[Part]) -> Pasted {
+    let _lock = handoff::lock();
+    let token = handoff::new_token();
+    let before = sequence();
+    // Yours: on the clipboard now, or, while an earlier paste's restore is
+    // still to come and the clipboard holds what it left, what that one
+    // would have put back.
+    let mut took_over = false;
+    let old = clipboard_save().map(|now| {
+        let earlier = handoff::take_over(&left(), &token);
+        took_over = earlier.is_some();
+        earlier.and_then(|bytes| decode(&bytes)).unwrap_or(now)
+    });
     wait_for_modifiers();
+    let mut pasted = Pasted::Yes;
     for (i, part) in parts.iter().enumerate() {
         let set = match part {
             Part::File(path) => set_files(&[Path::new(path)]),
             Part::Text(text) => clipboard_set(text),
         };
         if !set {
-            // Another program holds the clipboard: Ctrl+V would paste whatever was there.
-            return false;
+            // Another program holds the clipboard: Ctrl+V would paste
+            // whatever was there.
+            pasted = if i == 0 { Pasted::No } else { Pasted::Partly };
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
-        press(b'V', true);
+        press(b'V', &[VK_CONTROL]);
         if i + 1 < parts.len() {
             std::thread::sleep(Duration::from_millis(300)); // let the app read the clipboard before it changes
         }
     }
-    restore_later(old);
-    true
+    // Yours goes back if the paste changed the clipboard (even a part, or
+    // one emptied by a set that failed), or holds an earlier paste's.
+    if let Some(old) = old.filter(|_| took_over || sequence() != before) {
+        let left = left();
+        let tracked = handoff::hand_over(&encode(&old), &left, &token);
+        restore_later(old, left, token, tracked);
+    }
+    pasted
 }
 
 pub fn selected_text() -> Vec<String> {
@@ -253,12 +437,26 @@ pub fn selected_text() -> Vec<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    // In a terminal no copy key is safe: Ctrl+C with nothing selected stops
+    // what's running (and clears Claude Code's prompt), and Windows Terminal
+    // passes an unused Ctrl+Shift+C on as the same ^C. There, what you
+    // copied yourself is what's read.
+    if crate::target::is_terminal(&focused_window().app) {
+        return vec![clipboard_get().unwrap_or_default().replace("\r\n", "\n")];
+    }
+    // A paste's restore can't land in the middle (it compares the text, so
+    // it still applies once this puts the clipboard back).
+    let _lock = handoff::lock();
+    let saved = clipboard_save();
     let old = clipboard_get();
-    press(b'C', true);
+    let before = sequence();
+    press(b'C', &[VK_CONTROL]);
     std::thread::sleep(Duration::from_millis(250));
     let new = clipboard_get();
-    if let Some(old) = &old {
-        clipboard_set(old);
+    // Put back only if the copy changed it (with nothing selected, many apps
+    // copy nothing).
+    if let Some(saved) = saved.as_ref().filter(|_| sequence() != before) {
+        clipboard_restore(saved);
     }
     [new, old].map(|t| t.unwrap_or_default().replace("\r\n", "\n")).to_vec()
 }
@@ -343,132 +541,55 @@ pub fn listen(tx: Sender<HotkeyEvent>, recording: Arc<AtomicBool>) -> Result<(),
     Ok(())
 }
 
-// --- The focused text box, through UI Automation ------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// A COM object's method `index`, from its vtable.
-unsafe fn method<F: Copy>(obj: *mut c_void, index: usize) -> F {
-    unsafe {
-        let vtable = *(obj as *const *const usize);
-        std::mem::transmute_copy(&*vtable.add(index))
+    /// A picture (PNG) and text come back after a paste's text replaced them.
+    /// On the real clipboard, so only in CI: on yours, formats it doesn't keep
+    /// (an Excel copy's own) would be lost.
+    #[test]
+    fn clipboard_comes_back_whole() {
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let Some(yours) = clipboard_save() else { return }; // no clipboard here (a service)
+        let picture = unsafe {
+            windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(wide("PNG").as_ptr())
+        };
+        let pixels: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let text: Vec<u8> = wide("copied").iter().flat_map(|c| c.to_le_bytes()).collect();
+        let copied = clipboard_restore(&vec![(CF_UNICODETEXT, text), (picture, pixels.clone())]);
+        let saved = clipboard_save().unwrap_or_default();
+        let dictated = clipboard_set("dictated");
+        let between = clipboard_get();
+        clipboard_restore(&saved);
+        let (back, back_text) = (clipboard_save().unwrap_or_default(), clipboard_get());
+        clipboard_restore(&yours);
+        assert!(copied && dictated);
+        assert_eq!(between.as_deref(), Some("dictated"));
+        assert_eq!(back_text.as_deref(), Some("copied"));
+        // The memory's size may be rounded up: the picture's bytes come first.
+        assert!(back.iter().any(|(f, d)| *f == picture && d.starts_with(&pixels)), "picture lost");
     }
-}
 
-unsafe fn release(obj: *mut c_void) {
-    if !obj.is_null() {
-        unsafe { method::<unsafe extern "system" fn(*mut c_void) -> u32>(obj, 2)(obj) };
+    /// What the run folder's file holds (handoff.rs).
+    #[test]
+    fn saved_clipboard_round_trips() {
+        let saved: Saved = vec![(13, b"t\0e\0".to_vec()), (0xC0F3, vec![]), (8, vec![1; 300])];
+        assert_eq!(decode(&encode(&saved)), Some(saved.clone()));
+        assert_eq!(decode(&encode(&saved)[..20]), None); // cut short
+        assert_eq!(decode(&[]), Some(vec![]));
     }
-}
 
-fn guid(text: &str) -> GUID {
-    let mut g = GUID::from_u128(0);
-    unsafe { CLSIDFromString(wide(text).as_ptr(), &mut g) };
-    g
-}
-
-enum Prop {
-    Int(i32),
-    Text(String),
-}
-
-/// IUIAutomation, one per thread (COM objects belong to the thread that made them).
-struct Uia(*mut c_void);
-
-impl Uia {
-    fn new() -> Result<Uia, String> {
-        unsafe {
-            CoInitializeEx(std::ptr::null(), 0); // COINIT_MULTITHREADED; already initialized is fine
-            let (clsid, iid) = (guid("{ff48dba4-60ef-4201-aa87-54103eef594e}"), guid("{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}"));
-            let mut uia = std::ptr::null_mut();
-            let hr = CoCreateInstance(&clsid, std::ptr::null_mut(), 1, &iid, &mut uia);
-            if hr < 0 || uia.is_null() {
-                return Err(format!("UI Automation unavailable ({:#x})", hr as u32));
-            }
-            Ok(Uia(uia))
+    #[test]
+    fn kept_formats() {
+        for f in [8, 13, 15, 16, 17] {
+            assert!(kept_format(f), "{f:#x}");
+        }
+        // CF_TEXT and CF_OEMTEXT come back from CF_UNICODETEXT; handles aren't memory.
+        for f in [1, 2, 3, 7, 9, 14, 0x80, 0x200, 0x300] {
+            assert!(!kept_format(f), "{f:#x}");
         }
     }
-
-    /// A property of an element: an int or a string.
-    unsafe fn prop(element: *mut c_void, id: i32) -> Option<Prop> {
-        unsafe {
-            let mut var: VARIANT = std::mem::zeroed();
-            let get: unsafe extern "system" fn(*mut c_void, i32, *mut VARIANT) -> i32 = method(element, 10);
-            if get(element, id, &mut var) < 0 {
-                return None;
-            }
-            let inner = &var.Anonymous.Anonymous;
-            let value = match inner.vt {
-                3 => Some(Prop::Int(inner.Anonymous.lVal)), // VT_I4
-                8 => {
-                    // VT_BSTR
-                    let p = inner.Anonymous.bstrVal;
-                    let len = if p.is_null() { 0 } else { (0..).take_while(|&i| *p.add(i) != 0).count() };
-                    Some(Prop::Text(if p.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(p, len)) }))
-                }
-                _ => None,
-            };
-            VariantClear(&mut var);
-            value
-        }
-    }
-
-    /// All the text of an element with the Text pattern (rich text boxes, browsers).
-    unsafe fn document_text(element: *mut c_void) -> Option<String> {
-        unsafe {
-            let (mut pattern, mut doc, mut bstr) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null::<u16>());
-            let iid = guid("{32eba289-3583-42c9-9c59-3b6d9a1e9b6a}"); // IUIAutomationTextPattern
-            let as_pattern: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> i32 = method(element, 14);
-            let mut text = None;
-            if as_pattern(element, 10014, &iid, &mut pattern) >= 0 && !pattern.is_null() {
-                let range: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = method(pattern, 7); // DocumentRange
-                if range(pattern, &mut doc) >= 0 && !doc.is_null() {
-                    let get_text: unsafe extern "system" fn(*mut c_void, i32, *mut *const u16) -> i32 = method(doc, 12);
-                    if get_text(doc, -1, &mut bstr) >= 0 {
-                        let len = if bstr.is_null() { 0 } else { (0..).take_while(|&i| *bstr.add(i) != 0).count() };
-                        text = Some(if bstr.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(bstr, len)) });
-                    }
-                }
-            }
-            if !bstr.is_null() {
-                SysFreeString(bstr);
-            }
-            release(doc);
-            release(pattern);
-            text
-        }
-    }
-
-    /// (pid, text) of the focused element, if it holds text.
-    fn focused_text(&self) -> Option<(u32, String)> {
-        unsafe {
-            let mut element = std::ptr::null_mut();
-            let focused: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = method(self.0, 8); // GetFocusedElement
-            if focused(self.0, &mut element) < 0 || element.is_null() {
-                return None;
-            }
-            let pid = match Self::prop(element, 30002) {
-                Some(Prop::Int(pid)) => pid as u32, // UIA_ProcessIdPropertyId
-                _ => 0,
-            };
-            let text = match Self::prop(element, 30045) {
-                Some(Prop::Text(text)) if !text.is_empty() => Some(text), // UIA_ValueValuePropertyId
-                _ => Self::document_text(element),
-            };
-            release(element);
-            text.filter(|t| !t.is_empty()).map(|t| (pid, t))
-        }
-    }
-}
-
-thread_local! {
-    static UIA: Result<Uia, String> = Uia::new();
-}
-
-pub fn focused_text() -> Option<(u32, String)> {
-    UIA.with(|uia| match uia {
-        Ok(uia) => uia.focused_text(),
-        Err(e) => {
-            crate::paths::info(format_args!("can't read the text box: {e}"));
-            None
-        }
-    })
 }

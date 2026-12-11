@@ -13,7 +13,7 @@ use localflow_core::{Config, Localflow, Part};
 use localflow_desktop::diagram::{Drawn, fenced, save};
 use localflow_desktop::history::{self, Entry};
 use localflow_desktop::learn::remember;
-use localflow_desktop::paste::{Key, paste_parts, paste_text, press};
+use localflow_desktop::paste::{Key, Pasted, paste_parts, paste_text, press};
 use localflow_desktop::paths::{info, warn};
 use localflow_desktop::project::file_candidates;
 use localflow_desktop::target::{Kind, Target, deliver, focused_window};
@@ -185,11 +185,11 @@ impl Dictation {
         if let Some(snippet) = snippet(&heard.text, &snippets) {
             self.ui.send(UiMsg::Hide);
             std::thread::sleep(Duration::from_millis(100)); // the overlay goes before the paste
-            let pasted = deliver(&snippet.text, target.as_ref(), &[]);
-            keep(&snippet.text, if pasted { "snippet" } else { "copied" });
-            info(format_args!("{secs:.1}s of audio: a snippet{}", if pasted { "" } else { " (left on the clipboard)" }));
-            if !pasted {
-                return message(&copied(), 2500);
+            let how = deliver(&snippet.text, target.as_ref(), &[]);
+            keep(&snippet.text, if how == Pasted::Yes { "snippet" } else { not_pasted_label(how) });
+            info(format_args!("{secs:.1}s of audio: a snippet{}", not_pasted_log(how)));
+            if how != Pasted::Yes {
+                return message(&not_pasted(how, self.lf.cfg.history), 2500);
             }
             return message("Pasted a snippet", 1200);
         }
@@ -229,17 +229,17 @@ impl Dictation {
                         }
                         self.ui.send(UiMsg::Hide);
                         std::thread::sleep(Duration::from_millis(100));
-                        let pasted = paste_diagram(&diagram, &drawn, target.as_ref());
-                        keep(&diagram.mermaid, if pasted { "diagram" } else { "copied" });
+                        let how = paste_diagram(&diagram, &drawn, target.as_ref());
+                        keep(&diagram.mermaid, if how == Pasted::Yes { "diagram" } else { not_pasted_label(how) });
                         info(format_args!(
                             "{secs:.1}s of audio: a {} in {:.2}s, {}{}",
                             diagram.kind.name(),
                             start.elapsed().as_secs_f32(),
                             drawn.png.display(),
-                            if pasted { "" } else { " (left on the clipboard)" }
+                            not_pasted_log(how)
                         ));
-                        if !pasted {
-                            return message(&copied(), 2500);
+                        if how != Pasted::Yes {
+                            return message(&not_pasted(how, self.lf.cfg.history), 2500);
                         }
                         return message(&format!("Pasted a {}", diagram.kind.name()), 1200);
                     }
@@ -286,12 +286,13 @@ impl Dictation {
         }
         self.ui.send(UiMsg::Hide);
         std::thread::sleep(Duration::from_millis(100)); // the overlay goes before the paste
-        let pasted = deliver(&text, target.as_ref(), &offered);
+        let how = deliver(&text, target.as_ref(), &offered);
+        let pasted = how == Pasted::Yes;
         let sent = pasted && send && {
             std::thread::sleep(Duration::from_millis(150)); // the agent takes the paste first
             press(Key::Enter)
         };
-        keep(&text, if sent { "sent" } else if pasted { "pasted" } else { "copied" });
+        keep(&text, if sent { "sent" } else if pasted { "pasted" } else { not_pasted_label(how) });
         remember(&text);
         info(format_args!(
             "{secs:.1}s of audio: transcribed in {:.2}s, done in {:.2}s{}{}{}",
@@ -299,10 +300,10 @@ impl Dictation {
             start.elapsed().as_secs_f32(),
             if offered.is_empty() { String::new() } else { format!(" ({} files offered)", offered.len()) },
             if quiet > 0 { format!(" ({quiet} quiet segments)") } else { String::new() },
-            if sent { " and sent" } else if pasted { "" } else { " (left on the clipboard)" },
+            if sent { " and sent" } else { not_pasted_log(how) },
         ));
         if !pasted {
-            return message(&copied(), 2500);
+            return message(&not_pasted(how, self.lf.cfg.history), 2500);
         }
         // A moment of "it went in", once the text is there (and a word when
         // the cleanup couldn't run: the transcript as heard went in).
@@ -318,8 +319,8 @@ impl Dictation {
 
 /// Paste a drawn diagram: where code goes (an editor, a terminal) its
 /// Mermaid, which they show or take as it is; anywhere else the picture,
-/// pasted as a file. False when the paste keys couldn't be sent.
-fn paste_diagram(diagram: &Diagram, drawn: &Drawn, target: Option<&Target>) -> bool {
+/// pasted as a file.
+fn paste_diagram(diagram: &Diagram, drawn: &Drawn, target: Option<&Target>) -> Pasted {
     match target.map(|t| t.kind) {
         Some(Kind::Editor | Kind::Terminal) => paste_text(&fenced(&diagram.mermaid)),
         _ => paste_parts(&[Part::File(drawn.png.to_string_lossy().into_owned())]),
@@ -337,7 +338,7 @@ fn run_command(cmd: Command) -> bool {
             }
         }
         Command::Slash(slash) => {
-            paste_text(slash) && {
+            paste_text(slash) == Pasted::Yes && {
                 std::thread::sleep(Duration::from_millis(150));
                 press(Key::Enter)
             }
@@ -346,10 +347,37 @@ fn run_command(cmd: Command) -> bool {
     }
 }
 
-/// For the pill when the paste keys couldn't be sent.
-fn copied() -> String {
-    let keys = if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" };
-    format!("Copied: paste with {keys}")
+/// For the pill when the paste didn't go in. `kept`: history has it.
+fn not_pasted(how: Pasted, kept: bool) -> String {
+    match how {
+        Pasted::Partly if kept => "Partly pasted: see localflow history".into(),
+        Pasted::Partly => "Partly pasted: clipboard failed".into(),
+        Pasted::No if kept => "Couldn't paste: see localflow history".into(),
+        Pasted::No => "Couldn't set the clipboard".into(),
+        _ => {
+            let keys = if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" };
+            format!("Copied: paste with {keys}")
+        }
+    }
+}
+
+/// History's label for a paste that didn't go in.
+fn not_pasted_label(how: Pasted) -> &'static str {
+    match how {
+        Pasted::Partly => "partly pasted",
+        Pasted::No => "not pasted",
+        _ => "copied",
+    }
+}
+
+/// The end of the log line (nothing when it was pasted).
+fn not_pasted_log(how: Pasted) -> &'static str {
+    match how {
+        Pasted::Yes => "",
+        Pasted::OnClipboard => " (left on the clipboard)",
+        Pasted::No => " (not pasted: the clipboard couldn't be set)",
+        Pasted::Partly => " (partly pasted: the clipboard couldn't be set for the rest)",
+    }
 }
 
 /// An error, short enough for the pill.

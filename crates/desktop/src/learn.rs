@@ -12,23 +12,6 @@ use serde_json::{Value, json};
 
 use crate::paths::{info, make_run_dir, run_dir};
 
-/// LOCALFLOW_LEARN: with the learn key, or never.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Learning {
-    Key,
-    Off,
-}
-
-/// LOCALFLOW_LEARN from the environment or the env file ("key" by default).
-pub fn learning_mode() -> Learning {
-    let from_file = || {
-        let text = std::fs::read_to_string(localflow_core::config_dir().join("env")).ok()?;
-        text.lines().filter_map(|l| l.trim().split_once('=')).find(|(k, _)| *k == "LOCALFLOW_LEARN").map(|(_, v)| v.to_string())
-    };
-    let value = std::env::var("LOCALFLOW_LEARN").ok().or_else(from_file).unwrap_or_default();
-    if value.trim().eq_ignore_ascii_case("off") { Learning::Off } else { Learning::Key }
-}
-
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -37,21 +20,21 @@ pub fn last_file() -> PathBuf {
     run_dir().join("last.json")
 }
 
-/// Keep `text` as the last dictation. Returns its time stamp, which tells
-/// a watcher whether a newer dictation took over.
-pub fn remember(text: &str) -> f64 {
-    let stamp = now();
-    if let Err(e) = make_run_dir().and_then(|_| remember_at(&last_file(), text, stamp)) {
+/// Keep `text` as the last dictation.
+pub fn remember(text: &str) {
+    if let Err(e) = make_run_dir().and_then(|_| remember_at(&last_file(), text, now())) {
         info(format_args!("couldn't keep the last dictation: {e}"));
     }
-    stamp
 }
 
 /// Write the last dictation to `path` (only you can read it on Unix).
 pub fn remember_at(path: &Path, text: &str, stamp: f64) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    // A new file, never one that's there (a link someone left would be
+    // followed): a stale one from a crash is removed first.
+    let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(&tmp)?.write_all(json!({"text": text, "time": stamp}).to_string().as_bytes())?;
@@ -90,7 +73,7 @@ pub fn learn_correction(lf: &Localflow) -> String {
 /// your fixed version of it (most likely first).
 pub fn learn_from(lf: &Localflow, last: &str, candidates: Vec<String>) -> String {
     let Some(pairs) = candidates.iter().filter(|t| !t.trim().is_empty()).find_map(|t| corrections(last, t)) else {
-        return "Select the text you fixed".into();
+        return "Select or copy the text you fixed".into();
     };
     if pairs.is_empty() {
         return "No changed words found".into();
@@ -102,15 +85,4 @@ pub fn learn_from(lf: &Localflow, last: &str, candidates: Vec<String>) -> String
         }
         Err(e) => format!("Couldn't save: {e}"),
     }
-}
-
-/// (pid, text) of the text box you're typing in: macOS and Windows (Linux
-/// apps don't expose theirs).
-pub fn focused_text() -> Option<(u32, String)> {
-    #[cfg(windows)]
-    return crate::windows::focused_text();
-    #[cfg(target_os = "macos")]
-    return crate::macos::focused_text();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    None
 }
