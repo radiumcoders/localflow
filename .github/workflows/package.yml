@@ -59,6 +59,7 @@ jobs:
         include:
           - os: windows-latest
             name: windows
+            features: vulkan       # transcription on the GPU
           - os: macos-latest       # Apple Silicon
             name: macos-arm64
           - os: macos-15-intel     # Intel
@@ -95,6 +96,20 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.Util.wixext/5.0.2
+      # The Windows GPU build: Vulkan's headers, glslc and the loader's import
+      # library. The app itself needs only the graphics driver's vulkan-1.dll,
+      # and runs on the CPU without one.
+      - name: Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VULKAN_VERSION: 1.4.313.2
+        run: |
+          curl.exe -sSfL -o "$env:RUNNER_TEMP\vulkan-sdk.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          Start-Process -Wait -FilePath "$env:RUNNER_TEMP\vulkan-sdk.exe" -ArgumentList '--root', "C:\VulkanSDK\$env:VULKAN_VERSION", '--accept-licenses', '--default-answer', '--confirm-command', 'install'
+          if (-not (Test-Path "C:\VulkanSDK\$env:VULKAN_VERSION\Lib\vulkan-1.lib")) { throw "the Vulkan SDK didn't install" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\Bin"
       - name: Linux packages (headers to build, Vulkan shaders and SPIR-V headers; Xvfb, paste tools, speech to test)
         if: runner.os == 'Linux'
         run: |

@@ -38,6 +38,8 @@
 mod cleanup_model;
 mod cli;
 mod dictation;
+#[cfg(all(windows, feature = "vulkan"))]
+mod no_vulkan;
 mod platform;
 mod selftest;
 mod session;
