@@ -120,7 +120,9 @@ cargo build --release          # needs Rust and cmake (whisper.cpp, llama.cpp); 
                                # the ALSA, Wayland, X11, xkbcommon and fontconfig headers
 target/release/localflow       # the settings window (Linux) or the background app
 cargo xtask package --version 0.2.0 [--features vulkan]   # the installer, in build/
-                               # (vulkan: the Vulkan SDK, with VULKAN_SDK set, on Windows)
+                               # (vulkan on Windows: the Vulkan SDK, with VULKAN_SDK set,
+                               # and a short CARGO_TARGET_DIR such as C:\t: paths past 260
+                               # characters fail)
 ```
 
 ## Dictating

@@ -155,6 +155,12 @@ impl Dictation {
             }
         };
         let t_stt = start.elapsed();
+        // Before any of the ways a dictation ends (a snippet, a command, a diagram...).
+        let device = match localflow_speech::gpu().filter(|_| self.lf.cfg.speech_gpu) {
+            Some(gpu) => format!("the GPU ({})", gpu.name),
+            None => "the CPU".into(),
+        };
+        info(format_args!("{secs:.1}s of audio: transcribed on {device}"));
         if heard.text.trim().is_empty() {
             info(format_args!("{secs:.1}s of audio, nothing heard"));
             return message("Nothing heard", 1600);
@@ -293,12 +299,8 @@ impl Dictation {
         };
         keep(&text, if sent { "sent" } else if pasted { "pasted" } else { "copied" });
         remember(&text);
-        let device = match localflow_speech::gpu().filter(|_| self.lf.cfg.speech_gpu) {
-            Some(gpu) => format!("the GPU ({})", gpu.name),
-            None => "the CPU".into(),
-        };
         info(format_args!(
-            "{secs:.1}s of audio: transcribed in {:.2}s on {device}, done in {:.2}s{}{}{}",
+            "{secs:.1}s of audio: transcribed in {:.2}s, done in {:.2}s{}{}{}",
             t_stt.as_secs_f32(),
             start.elapsed().as_secs_f32(),
             if offered.is_empty() { String::new() } else { format!(" ({} files offered)", offered.len()) },

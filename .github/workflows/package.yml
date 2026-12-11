@@ -60,6 +60,10 @@ jobs:
           - os: windows-latest
             name: windows
             features: vulkan       # transcription on the GPU
+            # A short build folder: ggml's Vulkan shader generator builds deep
+            # inside it, and MSBuild fails past Windows' 260-character paths.
+            target_dir: D:/t
+            cache_target: ../../../t   # the same, from the checkout (D:\a\localflow\localflow)
           - os: macos-latest       # Apple Silicon
             name: macos-arm64
           - os: macos-15-intel     # Intel
@@ -73,10 +77,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true   # llama.cpp, for the cleanup model
+      - name: Build folder
+        if: matrix.target_dir
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${{ matrix.target_dir }}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-portable-ggml
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          workspaces: ". -> ${{ matrix.cache_target || 'target' }}"
       # localflow's own cleanup model, which setup downloads (and runs
       # in-process) in the installed-app checks below.
       - uses: actions/cache@v4
@@ -134,7 +143,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Start-Process target/release/localflow.exe -ArgumentList '_message', 'Transcribing', '8000'
+          Start-Process "$(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' })/release/localflow.exe" -ArgumentList '_message', 'Transcribing', '8000'
           Start-Sleep 3
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -165,7 +174,7 @@ jobs:
         env:
           LOCALFLOW_MODEL: ""
         run: |
-          bin=target/release/localflow$([[ $RUNNER_OS == Windows ]] && echo .exe || true)
+          bin=${CARGO_TARGET_DIR:-target}/release/localflow$([[ $RUNNER_OS == Windows ]] && echo .exe || true)
           "$bin" models download localflow-clean
           "$bin" --check
           echo "the meeting is at three uh no four" | "$bin" -
