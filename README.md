@@ -501,8 +501,9 @@ what `localflow --selftest` checks on yours.
 ## Known limitations
 
 - The installers aren't signed yet (SmartScreen and Gatekeeper ask once).
-- On Hyprland, apps running through XWayland get garbled keys from `wtype`,
-  so pasting into them fails; native Wayland apps are fine.
+- On Hyprland, apps running through XWayland need `xdotool` for the paste
+  keys (`wtype`'s arrive there as other keys); without it the text stays on
+  the clipboard for you to paste. Native Wayland apps are fine.
 - File references are found by name: "the install file" finds `install.py`,
   but a description ("the file with the hotkey code") doesn't.
 - Misheard words are fixed reliably only when they're in `words.txt` with a
