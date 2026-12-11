@@ -47,6 +47,13 @@ unsafe extern "system" fn get_instance_proc_addr(_instance: *const c_void, name:
     std::ptr::null()
 }
 
+/// Any other Vulkan function ggml imports directly (only called once Vulkan
+/// has started, which it doesn't here): one that fails, rather than a crash
+/// if that changes. Safe for any signature on x64: the caller cleans up.
+unsafe extern "system" fn no_vulkan_call() -> i32 {
+    VK_ERROR_INITIALIZATION_FAILED
+}
+
 unsafe extern "system" fn no_vulkan(notify: u32, info: *const DelayLoadInfo) -> *const c_void {
     let Some(info) = (unsafe { info.as_ref() }) else { return std::ptr::null() };
     if info.dll.is_null() || !unsafe { CStr::from_ptr(info.dll) }.to_bytes().eq_ignore_ascii_case(b"vulkan-1.dll") {
@@ -59,12 +66,12 @@ unsafe extern "system" fn no_vulkan(notify: u32, info: *const DelayLoadInfo) -> 
             let exe = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
             exe as *const c_void
         }
-        DLI_FAIL_GET_PROC
-            if info.by_name != 0
-                && !info.proc_name.is_null()
-                && unsafe { CStr::from_ptr(info.proc_name) }.to_bytes() == b"vkGetInstanceProcAddr" =>
-        {
-            get_instance_proc_addr as *const c_void
+        DLI_FAIL_GET_PROC if info.by_name != 0 && !info.proc_name.is_null() => {
+            match unsafe { CStr::from_ptr(info.proc_name) }.to_bytes() {
+                b"vkGetInstanceProcAddr" => get_instance_proc_addr as *const c_void,
+                name if name.starts_with(b"vk") => no_vulkan_call as *const c_void,
+                _ => std::ptr::null(),
+            }
         }
         _ => std::ptr::null(),
     }

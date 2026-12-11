@@ -25,6 +25,13 @@ static vk_void_function __stdcall no_get_instance_proc_addr(void * instance, con
     return NULL;
 }
 
+// Any other Vulkan function ggml imports directly (only called once Vulkan
+// has started, which it doesn't here): one that fails, rather than a crash
+// if that changes. Safe for any signature on x64: the caller cleans up.
+static int __stdcall no_vulkan_call(void) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
 static FARPROC WINAPI no_vulkan(unsigned notify, PDelayLoadInfo info) {
     if (lstrcmpiA(info->szDll, "vulkan-1.dll") != 0) {
         return NULL;
@@ -34,9 +41,13 @@ static FARPROC WINAPI no_vulkan(unsigned notify, PDelayLoadInfo info) {
         // and comes back here as dliFailGetProc.
         return (FARPROC) GetModuleHandleW(NULL);
     }
-    if (notify == dliFailGetProc && info->dlp.fImportByName &&
-        lstrcmpA(info->dlp.szProcName, "vkGetInstanceProcAddr") == 0) {
-        return (FARPROC) no_get_instance_proc_addr;
+    if (notify == dliFailGetProc && info->dlp.fImportByName && info->dlp.szProcName) {
+        if (lstrcmpA(info->dlp.szProcName, "vkGetInstanceProcAddr") == 0) {
+            return (FARPROC) no_get_instance_proc_addr;
+        }
+        if (info->dlp.szProcName[0] == 'v' && info->dlp.szProcName[1] == 'k') {
+            return (FARPROC) no_vulkan_call;
+        }
     }
     return NULL;
 }
