@@ -35,40 +35,59 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     }
     let dir = config_dir();
-    let speech = speech.unwrap_or_else(|| models::recommended(Config::from_env().speech_gpu).id.to_string());
-    let Some(info) = models::MODELS.iter().find(|m| m.id == speech) else {
+    let cfg = Config::from_env();
+    // Only what was asked for changes: a speech model already chosen (in the
+    // settings, say) stays, and one is written only when none is set yet.
+    // A speech model file of your own (a path) stays too.
+    let own_file = cfg.speech_model.as_deref().map(str::trim).filter(|m| speech.is_none() && std::path::Path::new(m).is_file());
+    let (speech, write_speech) = match (speech, cfg.speech_model.as_deref()) {
+        (Some(id), _) => (id, true),
+        (None, Some(id)) if models::unknown(Some(id)).is_none() => (id.to_string(), false),
+        (None, _) => (models::recommended(cfg.speech_gpu).id.to_string(), true),
+    };
+    let info = models::MODELS.iter().find(|m| m.id == speech);
+    if info.is_none() && own_file.is_none() {
         eprintln!("localflow: no speech model {speech} (see `localflow models`)");
         return ExitCode::from(2);
+    }
+    // A file of your own, by its full path: dictations run from elsewhere.
+    let model = match model.as_deref() {
+        None => None,
+        Some(m) if m == localflow_core::local::MODEL.id => Some(None),
+        Some(m) => match std::path::absolute(m) {
+            Ok(path) => Some(Some(path.display().to_string())),
+            Err(e) => {
+                eprintln!("localflow: {m}: {e}");
+                return ExitCode::from(2);
+            }
+        },
     };
     println!("== settings in {}", dir.display());
-    let changes = [
-        ("LOCALFLOW_MODEL", Some(model.as_deref().unwrap_or(localflow_core::local::MODEL.id))),
-        ("LOCALFLOW_SPEECH_MODEL", Some(info.id)),
+    let mut changes = vec![
         // From before localflow ran only its own model.
         ("LOCALFLOW_API_URL", None),
         ("LOCALFLOW_API_KEY", None),
     ];
+    if let Some(model) = &model {
+        changes.push(("LOCALFLOW_MODEL", model.as_deref()));
+    }
+    if let Some(info) = info.filter(|_| write_speech && own_file.is_none()) {
+        changes.push(("LOCALFLOW_SPEECH_MODEL", Some(info.id)));
+    }
     if let Err(e) = save_settings(&dir, &changes) {
         eprintln!("localflow: couldn't save the settings: {e}");
         return ExitCode::FAILURE;
     }
 
-    println!("== speech model: {} ({} MB)", info.name, info.size_mb());
-    if !models::installed(info.id) {
-        let mut last = u64::MAX;
-        let mut progress = |done: u64, total: u64| {
-            let pct = (done * 100).checked_div(total).unwrap_or(0);
-            if pct / 10 != last {
-                last = pct / 10;
-                println!("   {pct}%");
+    match (own_file, info) {
+        (Some(file), _) => println!("== speech model: {file} (your own file)"),
+        (None, Some(info)) => {
+            if let Err(code) = speech_model(info) {
+                return code;
             }
-        };
-        if let Err(e) = models::download(info.id, &mut progress, &AtomicBool::new(false)) {
-            eprintln!("localflow: couldn't download {}: {e}", info.id);
-            return ExitCode::FAILURE;
         }
+        (None, None) => unreachable!("checked above"),
     }
-    println!("   in {}", models::models_dir().display());
 
     let lf = Localflow::new(Config::from_env());
     println!("== cleanup: {}", lf.cfg.model);
@@ -262,4 +281,25 @@ fn uid() -> u32 {
 #[cfg(not(unix))]
 fn uid() -> u32 {
     0
+}
+
+/// A listed speech model, downloaded if it isn't yet.
+fn speech_model(info: &models::Model) -> Result<(), ExitCode> {
+    println!("== speech model: {} ({} MB)", info.name, info.size_mb());
+    if !models::installed(info.id) {
+        let mut last = u64::MAX;
+        let mut progress = |done: u64, total: u64| {
+            let pct = (done * 100).checked_div(total).unwrap_or(0);
+            if pct / 10 != last {
+                last = pct / 10;
+                println!("   {pct}%");
+            }
+        };
+        if let Err(e) = models::download(info.id, &mut progress, &AtomicBool::new(false)) {
+            eprintln!("localflow: couldn't download {}: {e}", info.id);
+            return Err(ExitCode::FAILURE);
+        }
+    }
+    println!("   in {}", models::models_dir().display());
+    Ok(())
 }
