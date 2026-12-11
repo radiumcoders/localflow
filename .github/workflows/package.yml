@@ -6,7 +6,10 @@ name: package
 # tag also publishes them as a GitHub release.
 #
 # On master, v* tags, by hand, and pull requests that change how the app is
-# built or packaged; ci covers the code itself on every pull request.
+# built, packaged or installed (setup.rs and platform.rs: the background app,
+# the login item, the AppImage's own copy, which only these checks run); ci
+# covers the rest of the code on every pull request. ci builds without LTO,
+# so an LTO-only problem shows here, on master.
 
 on:
   push:
@@ -22,6 +25,8 @@ on:
       - crates/*/Cargo.toml
       - crates/llm/native/**
       - crates/llm/llama.cpp
+      - crates/app/src/setup.rs
+      - crates/app/src/platform.rs
       - .gitmodules
       - Cargo.toml
       - Cargo.lock
