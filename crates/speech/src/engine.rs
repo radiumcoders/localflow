@@ -141,8 +141,8 @@ pub struct Gpu {
 }
 
 /// The GPU this build of whisper would use, if any: Metal on a Mac, Vulkan
-/// when built with the `vulkan` feature (the Windows build has none). Looked
-/// up once.
+/// when built with the `vulkan` feature (the Linux and Windows installers).
+/// Looked up once.
 pub fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| {

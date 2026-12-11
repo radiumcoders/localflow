@@ -36,6 +36,7 @@ on:
       - crates/app/src/selftest.rs
       - crates/app/src/cli.rs
       - crates/desktop/src/hotkey.rs
+      - crates/app/src/no_vulkan.rs   # tested only here: the no-Vulkan step
       - .gitmodules
       - Cargo.toml
       - Cargo.lock
@@ -59,6 +60,11 @@ jobs:
         include:
           - os: windows-latest
             name: windows
+            features: vulkan       # transcription on the GPU
+            # A short build folder: ggml's Vulkan shader generator builds deep
+            # inside it, and MSBuild fails past Windows' 260-character paths.
+            target_dir: D:/t
+            cache_target: ../../../t   # the same, from the checkout (D:\a\localflow\localflow)
           - os: macos-latest       # Apple Silicon
             name: macos-arm64
           - os: macos-15-intel     # Intel
@@ -72,10 +78,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true   # llama.cpp, for the cleanup model
+      - name: Build folder
+        if: matrix.target_dir
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=${{ matrix.target_dir }}" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-portable-ggml
           save-if: ${{ github.ref == 'refs/heads/master' }}
+          workspaces: ". -> ${{ matrix.cache_target || 'target' }}"
       # localflow's own cleanup model, which setup downloads (and runs
       # in-process) in the installed-app checks below.
       - uses: actions/cache@v4
@@ -95,6 +106,23 @@ jobs:
         run: |
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.Util.wixext/5.0.2
+      # The Windows GPU build: Vulkan's headers, glslc and the loader's import
+      # library. The app itself needs only the graphics driver's vulkan-1.dll,
+      # and runs on the CPU without one.
+      - name: Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VULKAN_VERSION: 1.4.313.2
+        run: |
+          curl.exe -sSfL -o "$env:RUNNER_TEMP\vulkan-sdk.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          # LunarG's, signed: not something else served under its name.
+          $sig = Get-AuthenticodeSignature "$env:RUNNER_TEMP\vulkan-sdk.exe"
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'LunarG') { throw "the Vulkan SDK installer isn't signed by LunarG: $($sig.Status) $($sig.SignerCertificate.Subject)" }
+          Start-Process -Wait -FilePath "$env:RUNNER_TEMP\vulkan-sdk.exe" -ArgumentList '--root', "C:\VulkanSDK\$env:VULKAN_VERSION", '--accept-licenses', '--default-answer', '--confirm-command', 'install'
+          if (-not (Test-Path "C:\VulkanSDK\$env:VULKAN_VERSION\Lib\vulkan-1.lib")) { throw "the Vulkan SDK didn't install" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\Bin"
       - name: Linux packages (headers to build, Vulkan shaders and SPIR-V headers; Xvfb, paste tools, speech to test)
         if: runner.os == 'Linux'
         run: |
@@ -119,7 +147,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Start-Process target/release/localflow.exe -ArgumentList '_message', 'Transcribing', '8000'
+          Start-Process "$(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' })/release/localflow.exe" -ArgumentList '_message', 'Transcribing', '8000'
           Start-Sleep 3
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -150,10 +178,31 @@ jobs:
         env:
           LOCALFLOW_MODEL: ""
         run: |
-          bin=target/release/localflow$([[ $RUNNER_OS == Windows ]] && echo .exe || true)
+          bin=${CARGO_TARGET_DIR:-target}/release/localflow$([[ $RUNNER_OS == Windows ]] && echo .exe || true)
           "$bin" models download localflow-clean
           "$bin" --check
           echo "the meeting is at three uh no four" | "$bin" -
+      # The GPU build without a Vulkan driver (src/no_vulkan.rs and
+      # native/no_vulkan.c): a copy of it next to a vulkan-1.dll that isn't
+      # one (found first, it fails to load whatever this runner has) must
+      # still start, load the cleanup engine and transcribe, on the CPU.
+      - name: Without a Vulkan driver (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LOCALFLOW_MODEL: ""
+          LOCALFLOW_SPEECH_MODEL: tiny.en
+        run: |
+          $dir = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\no-vulkan"
+          Copy-Item "$env:CARGO_TARGET_DIR/release/localflow.exe" $dir
+          Set-Content "$dir\vulkan-1.dll" "not a DLL"
+          $exe = "$dir\localflow.exe"
+          # Piped: localflow.exe is a GUI program, which PowerShell's & doesn't wait for.
+          & $exe models download tiny.en | Out-Host; if ($LASTEXITCODE) { throw "couldn't download tiny.en" }
+          & $exe --check | Out-Host; if ($LASTEXITCODE) { throw "the cleanup engine didn't load without Vulkan" }
+          $out = & $exe --selftest | Out-String
+          Write-Output $out
+          if ($out -notmatch 'PASS speech model: tiny.en loaded and ran') { throw "transcription didn't run without Vulkan" }
       - name: Log
         if: always()
         shell: bash

@@ -48,6 +48,8 @@ it's more accurate, and what you say is sent to Anthropic to be cleaned up),
 or localflow's own model, which runs on your computer so nothing leaves it.
 localflow downloads its own cleanup model (351 MB) either way and runs it
 itself, also when Claude can't be reached: there's nothing else to install.
+Transcription and cleanup run on the GPU through Vulkan, which comes with your
+graphics driver (NVIDIA, AMD or Intel), else on the CPU.
 Then try a dictation in the window. Open it from the Start menu again to
 change the settings. Uninstall it from Settings > Apps;
 that leaves your settings and vocabulary in `%APPDATA%\localflow` and the
@@ -118,6 +120,9 @@ cargo build --release          # needs Rust and cmake (whisper.cpp, llama.cpp); 
                                # the ALSA, Wayland, X11, xkbcommon and fontconfig headers
 target/release/localflow       # the settings window (Linux) or the background app
 cargo xtask package --version 0.2.0 [--features vulkan]   # the installer, in build/
+                               # (vulkan on Windows: the Vulkan SDK, with VULKAN_SDK set,
+                               # and a short CARGO_TARGET_DIR such as C:\t: paths past 260
+                               # characters fail)
 ```
 
 ## Dictating
@@ -502,9 +507,8 @@ what `localflow --selftest` checks on yours.
   but a description ("the file with the hotkey code") doesn't.
 - Misheard words are fixed reliably only when they're in `words.txt` with a
   hint.
-- Windows transcribes on the CPU (the GPU build needs the Vulkan SDK; Small
-  takes ~1 s there). Intel Macs use the CPU too, by default: Metal on their
-  integrated GPUs is slower than the CPU, or crashes.
+- Intel Macs transcribe on the CPU by default: Metal on their integrated GPUs
+  is slower than the CPU, or crashes.
 - On Windows, the hotkey and the paste don't reach windows running as
   administrator (an elevated terminal, Task Manager): nothing happens there.
   Ctrl+Shift+Space is taken from other programs while localflow runs.

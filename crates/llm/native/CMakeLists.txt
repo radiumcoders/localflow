@@ -17,6 +17,13 @@ add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
 add_library(localflow_llm SHARED lf.cpp)
 target_link_libraries(localflow_llm PRIVATE llama)
 target_compile_features(localflow_llm PRIVATE cxx_std_17)
+if(MSVC AND GGML_VULKAN)
+    # Loads without a Vulkan driver too, and runs on the CPU there (no_vulkan.c;
+    # delay-loading is MSVC's).
+    target_sources(localflow_llm PRIVATE no_vulkan.c)
+    target_link_options(localflow_llm PRIVATE /DELAYLOAD:vulkan-1.dll)
+    target_link_libraries(localflow_llm PRIVATE delayimp)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Keep the static libraries' symbols (ggml_*) out of the export table.
     target_link_options(localflow_llm PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)

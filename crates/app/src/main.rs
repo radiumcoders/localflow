@@ -38,6 +38,10 @@
 mod cleanup_model;
 mod cli;
 mod dictation;
+// On every Windows build, so CI checks it: it does nothing unless
+// vulkan-1.dll is delay-loaded (the vulkan feature, build.rs).
+#[cfg(windows)]
+mod no_vulkan;
 mod platform;
 mod selftest;
 mod session;
