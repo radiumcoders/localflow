@@ -41,6 +41,7 @@ on:
       - Cargo.lock
       - about.toml
       - about.hbs
+      - THIRD_PARTY_LICENSES.md   # packaged with the app
   workflow_dispatch:
 
 concurrency:
