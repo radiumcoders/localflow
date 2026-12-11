@@ -4,10 +4,31 @@ name: package
 # Intel) and the Linux AppImage with `cargo xtask package`, install each on a
 # fresh machine and check the installed app (`cargo xtask installed`). A v*
 # tag also publishes them as a GitHub release.
+#
+# On master, v* tags, by hand, and pull requests that change how the app is
+# built or packaged; ci covers the code itself on every pull request.
 
 on:
   push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/package.yml
+      - .cargo/**
+      - pkg/**
+      - crates/xtask/**
+      - crates/*/build.rs
+      - crates/*/Cargo.toml
+      - crates/llm/native/**
+      - crates/llm/llama.cpp
+      - Cargo.toml
+      - Cargo.lock
   workflow_dispatch:
+
+concurrency:
+  group: package-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: write
@@ -36,6 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-portable-ggml
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # localflow's own cleanup model, which setup downloads (and runs
       # in-process) in the installed-app checks below.
       - uses: actions/cache@v4
