@@ -100,14 +100,16 @@ static TERMINAL_CLASS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 
 /// Apps Hyprland tags "terminal" whose text box takes Ctrl+V: Ghostex's
 /// message box ignores Ctrl+Shift+V (its terminal pane is the other way round,
-/// but the message box is where you talk to it).
+/// but the message box is where you talk to it). Matched anywhere in the
+/// class: "ghostex", "Ghostex", "com.ghostex.app"...
 const NOT_TERMINALS: [&str; 1] = ["ghostex"];
 
 /// A terminal, by its class or Hyprland's "terminal" tag (dynamic tags carry
 /// a trailing "*").
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn is_terminal(class: &str, tags: &[String]) -> bool {
-    if NOT_TERMINALS.iter().any(|a| a.eq_ignore_ascii_case(class)) {
+    let lower = class.to_lowercase();
+    if NOT_TERMINALS.iter().any(|a| lower.contains(a)) {
         return false;
     }
     TERMINAL_CLASS.is_match(class) || tags.iter().any(|t| t.trim_end_matches('*') == "terminal")
@@ -236,6 +238,20 @@ mod linux {
         window.xwayland && std::env::var_os("DISPLAY").is_some() && which("xdotool").is_some()
     }
 
+    /// An XWayland window xdotool can't reach: wtype's keys would arrive as
+    /// other keys (Ctrl+V typed digits in Ghostex), so none are sent.
+    fn unreachable_x11(window: &crate::target::Window) -> bool {
+        if !window.xwayland || x11_keys_for(window) {
+            return false;
+        }
+        let why = if which("xdotool").is_none() { "xdotool isn't installed" } else { "DISPLAY isn't set" };
+        crate::paths::warn(format_args!(
+            "{} runs under XWayland and {why}: the text is on the clipboard (install xdotool to paste there)",
+            window.app
+        ));
+        true
+    }
+
     fn paste_wayland(parts: &[Part]) -> bool {
         let types = output(command("wl-paste").arg("--list-types"), Duration::from_secs(2));
         let old_type = types.lines().next().unwrap_or_default().to_string();
@@ -246,13 +262,25 @@ mod linux {
         let x11 = x11_keys_for(&window);
         let keys = wayland_keys(&window.app, &window.tags);
         let x_key = x11_key(&window.app, &window.tags);
+        if !window.app.is_empty() {
+            crate::paths::info(format_args!(
+                "pasting into {:?}{}{} with {}",
+                window.app,
+                if window.xwayland { " (XWayland)" } else { "" },
+                if window.tags.is_empty() { String::new() } else { format!(" tagged {}", window.tags.join(",")) },
+                if x11 { format!("xdotool {x_key}") } else { format!("wtype {}", keys.join(" ")) },
+            ));
+        }
+        let unreachable = unreachable_x11(&window);
         for (i, part) in parts.iter().enumerate() {
             match part {
                 Part::File(path) => feed(command("wl-copy").args(["--type", "text/uri-list"]), format!("{}\r\n", file_uri(path.as_ref())).as_bytes()),
                 Part::Text(text) => feed(&mut command("wl-copy"), text.as_bytes()),
             };
             sleep(50);
-            let sent = if x11 {
+            let sent = if unreachable {
+                false
+            } else if x11 {
                 quiet(command("xdotool").args(["key", "--clearmodifiers", x_key]))
             } else {
                 quiet(command("wtype").args(keys))
@@ -307,8 +335,11 @@ mod linux {
             Key::Enter => "Return",
             Key::Escape => "Escape",
         };
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() && x11_keys_for(&active_hyprland_window()) {
+        let window = if std::env::var_os("WAYLAND_DISPLAY").is_some() { active_hyprland_window() } else { Default::default() };
+        if x11_keys_for(&window) {
             quiet(command("xdotool").args(["key", "--clearmodifiers", name]))
+        } else if unreachable_x11(&window) {
+            false
         } else if std::env::var_os("WAYLAND_DISPLAY").is_some() && which("wtype").is_some() {
             quiet(command("wtype").args(["-k", name]))
         } else if std::env::var_os("DISPLAY").is_some() {
@@ -407,5 +438,10 @@ mod tests {
         // Ghostex is tagged a terminal, but its message box pastes with Ctrl+V.
         assert_eq!(x11_key("ghostex", &tags(&["terminal*"])), "ctrl+v");
         assert_eq!(wayland_keys("ghostex", &tags(&["terminal*"]))[3], "v");
+        // Under whatever class it reports.
+        for class in ["Ghostex", "com.ghostex.app", "ghostex-desktop"] {
+            assert_eq!(wayland_keys(class, &tags(&["terminal*"]))[3], "v", "{class}");
+            assert_eq!(x11_key(class, &tags(&["terminal*"])), "ctrl+v", "{class}");
+        }
     }
 }
