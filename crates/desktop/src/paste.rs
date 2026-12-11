@@ -239,16 +239,14 @@ mod linux {
     }
 
     /// An XWayland window xdotool can't reach: wtype's keys would arrive as
-    /// other keys (Ctrl+V typed digits in Ghostex), so none are sent.
-    fn unreachable_x11(window: &crate::target::Window) -> bool {
+    /// other keys (Ctrl+V typed digits in Ghostex), so none are sent. `then`
+    /// says what happens instead, for the log.
+    fn unreachable_x11(window: &crate::target::Window, then: &str) -> bool {
         if !window.xwayland || x11_keys_for(window) {
             return false;
         }
         let why = if which("xdotool").is_none() { "xdotool isn't installed" } else { "DISPLAY isn't set" };
-        crate::paths::warn(format_args!(
-            "{} runs under XWayland and {why}: the text is on the clipboard (install xdotool to paste there)",
-            window.app
-        ));
+        crate::paths::warn(format_args!("{} runs under XWayland and {why}: {then} (install xdotool to paste there)", window.app));
         true
     }
 
@@ -262,6 +260,12 @@ mod linux {
         let x11 = x11_keys_for(&window);
         let keys = wayland_keys(&window.app, &window.tags);
         let x_key = x11_key(&window.app, &window.tags);
+        if unreachable_x11(&window, "the text is on the clipboard") {
+            // All of it, as one text: a part at a time, only the first would stay.
+            let text: String = parts.iter().map(|p| match p { Part::Text(t) | Part::File(t) => t.as_str() }).collect();
+            feed(&mut command("wl-copy"), text.as_bytes());
+            return false;
+        }
         if !window.app.is_empty() {
             crate::paths::info(format_args!(
                 "pasting into {:?}{}{} with {}",
@@ -271,16 +275,13 @@ mod linux {
                 if x11 { format!("xdotool {x_key}") } else { format!("wtype {}", keys.join(" ")) },
             ));
         }
-        let unreachable = unreachable_x11(&window);
         for (i, part) in parts.iter().enumerate() {
             match part {
                 Part::File(path) => feed(command("wl-copy").args(["--type", "text/uri-list"]), format!("{}\r\n", file_uri(path.as_ref())).as_bytes()),
                 Part::Text(text) => feed(&mut command("wl-copy"), text.as_bytes()),
             };
             sleep(50);
-            let sent = if unreachable {
-                false
-            } else if x11 {
+            let sent = if x11 {
                 quiet(command("xdotool").args(["key", "--clearmodifiers", x_key]))
             } else {
                 quiet(command("wtype").args(keys))
@@ -338,7 +339,7 @@ mod linux {
         let window = if std::env::var_os("WAYLAND_DISPLAY").is_some() { active_hyprland_window() } else { Default::default() };
         if x11_keys_for(&window) {
             quiet(command("xdotool").args(["key", "--clearmodifiers", name]))
-        } else if unreachable_x11(&window) {
+        } else if unreachable_x11(&window, "the key wasn't pressed") {
             false
         } else if std::env::var_os("WAYLAND_DISPLAY").is_some() && which("wtype").is_some() {
             quiet(command("wtype").args(["-k", name]))
