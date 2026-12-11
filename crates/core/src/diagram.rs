@@ -526,14 +526,13 @@ impl Localflow {
             });
         }
         *self.engine.lock().unwrap() = None;
-        let mut engine = self.diagram_engine.lock().unwrap();
-        if engine.is_none() {
-            *engine = Some(load_model(&self.cfg.diagram_model_file(), self.cfg.cleanup_gpu)?);
-        }
+        // Freed as soon as it has answered: when the drawing fails, the
+        // dictation is cleaned up as text, and the cleanup model loads in its place.
+        let mut model = load_model(&self.cfg.diagram_model_file(), self.cfg.cleanup_gpu)?;
         // Cut off at the limit is fine: tidy draws what the circles repeat once.
-        let (answer, _) =
-            engine.as_mut().unwrap().complete_with(&prompt(request), Some(&grammar(request.kind)), 900).map_err(Error)?;
-        tidy(&answer).map(|d| d.laid_out_for(request)).ok_or_else(|| Error("couldn't draw that".into()))
+        let answer = model.complete_with(&prompt(request), Some(&grammar(request.kind)), 900).map_err(Error);
+        drop(model);
+        tidy(&answer?.0).map(|d| d.laid_out_for(request)).ok_or_else(|| Error("couldn't draw that".into()))
     }
 }
 

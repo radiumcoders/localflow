@@ -99,19 +99,25 @@ fn items<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 /// The diagram in Haiku's answer (the schema's JSON), or None when there's
 /// too little of one.
 pub(crate) fn diagram(answer: &Value) -> Option<Diagram> {
+    // What isn't drawn is said, as for a diagram drawn on this computer.
+    let with = |kind, (mermaid, left_out)| Diagram { left_out, ..Diagram::new(kind, mermaid) };
     match text(answer, "kind") {
-        "flowchart" => flowchart_from(answer).map(|mermaid| Diagram::new(Kind::Flowchart, mermaid)),
-        "mindmap" => mindmap_from(answer).map(|mermaid| Diagram::new(Kind::Mindmap, mermaid)),
+        "flowchart" => flowchart_from(answer).map(|drawn| with(Kind::Flowchart, drawn)),
+        "mindmap" => mindmap_from(answer).map(|drawn| with(Kind::Mindmap, drawn)),
         "sequence" => sequence_from(answer).map(|mermaid| Diagram::new(Kind::Sequence, mermaid)),
         _ => None,
     }
 }
 
-fn flowchart_from(answer: &Value) -> Option<String> {
-    let (mut labels, mut index) = (vec![], HashMap::new());
+fn flowchart_from(answer: &Value) -> Option<(String, Vec<String>)> {
+    let (mut labels, mut index, mut left_out): (Vec<(String, Shape)>, HashMap<String, usize>, _) = (vec![], HashMap::new(), vec![]);
     for node in items(answer, "nodes") {
-        let name = label(text(node, "label"));
-        if name.is_empty() || index.contains_key(text(node, "id")) {
+        let (id, name) = (text(node, "id"), label(text(node, "label")));
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(&n) = index.get(id) {
+            left_out.push(format!("\"{name}\": {id} is already \"{}\"", labels[n].0));
             continue;
         }
         let shape = match text(node, "shape") {
@@ -119,20 +125,33 @@ fn flowchart_from(answer: &Value) -> Option<String> {
             "start_end" => Shape::Terminal,
             _ => Shape::Step,
         };
-        index.insert(text(node, "id").to_string(), labels.len());
+        index.insert(id.to_string(), labels.len());
         labels.push((name, shape));
     }
     let mut seen = HashSet::new();
-    let edges: Vec<(usize, Option<String>, usize)> = items(answer, "edges")
-        .iter()
-        .filter_map(|e| Some((*index.get(text(e, "from"))?, Some(label(text(e, "label"))), *index.get(text(e, "to"))?)))
-        .filter(|(a, _, b)| seen.insert((*a, *b)))
-        .collect();
+    let mut edges: Vec<(usize, Option<String>, usize)> = vec![];
+    for e in items(answer, "edges") {
+        let (from, to) = (text(e, "from"), text(e, "to"));
+        match (index.get(from), index.get(to)) {
+            (Some(&a), Some(&b)) => {
+                if seen.insert((a, b)) {
+                    edges.push((a, Some(label(text(e, "label"))), b));
+                }
+            }
+            (a, _) => left_out.push(format!("\"{from} --> {to}\": no step {}", if a.is_none() { from } else { to })),
+        }
+    }
     let direction = if text(answer, "direction") == "LR" { "LR" } else { "TD" };
-    flowchart(direction, &labels, &edges)
+    let mermaid = flowchart(direction, &labels, &edges)?;
+    if !edges.is_empty() {
+        let used: HashSet<usize> = edges.iter().flat_map(|&(a, _, b)| [a, b]).collect();
+        let loose = labels.iter().enumerate().filter(|(n, _)| !used.contains(n));
+        left_out.extend(loose.map(|(_, (label, _))| format!("\"{label}\": no arrow to or from it")));
+    }
+    Some((mermaid, left_out))
 }
 
-fn mindmap_from(answer: &Value) -> Option<String> {
+fn mindmap_from(answer: &Value) -> Option<(String, Vec<String>)> {
     let nodes = items(answer, "nodes");
     let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (text(n, "id"), i)).collect();
     // Each node's parent node; none (the title) when it names no other node.
@@ -164,7 +183,25 @@ fn mindmap_from(answer: &Value) -> Option<String> {
     for (i, depth) in &order {
         out += &format!("{}{}\n", "  ".repeat(depth + 1), label(text(&nodes[*i], "label")));
     }
-    (!order.is_empty()).then_some(out)
+    // Why a topic with a name isn't drawn: what its parents are.
+    let why = |i: usize| {
+        let (mut at, mut seen) = (parents[i], HashSet::new());
+        while let Some(p) = at {
+            if !seen.insert(p) {
+                return "its parents go round in a circle";
+            }
+            if label(text(&nodes[p], "label")).is_empty() {
+                return "under a topic with no name";
+            }
+            at = parents[p];
+        }
+        "more than three levels deep"
+    };
+    let left_out = (0..nodes.len())
+        .filter(|&i| !drawn[i])
+        .filter_map(|i| Some(label(text(&nodes[i], "label"))).filter(|l| !l.is_empty()).map(|l| format!("\"{l}\": {}", why(i))))
+        .collect();
+    (!order.is_empty()).then_some((out, left_out))
 }
 
 fn sequence_from(answer: &Value) -> Option<String> {
@@ -276,6 +313,8 @@ mod tests {
         assert_eq!(d.kind, Kind::Flowchart);
         assert_eq!(d.mermaid, "flowchart TD\n    N1([\"Sign in\"])\n    N2{\"Password right ?\"}\n    N3[\"Show dashboard\"]\n    \
                                N1 --> N2\n    N2 -->|Yes sure| N3\n");
+        assert_eq!(d.left_out, ["\"Duplicate id\": a is already \"Sign in\"", "\"b --> zz\": no step zz",
+                                "\"Unused\": no arrow to or from it"]);
     }
 
     #[test]
@@ -289,6 +328,20 @@ mod tests {
                 {"id": "y", "label": "Orphan's child", "shape": "step", "parent": "nowhere"}]});
         assert_eq!(diagram(&answer).unwrap().mermaid,
                    "mindmap\n  root((Japan trip))\n    Tokyo\n      Shibuya\n    Kyoto\n    Loop\n    Orphan's child\n");
+        assert_eq!(diagram(&answer).unwrap().left_out, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn mindmap_says_what_it_left_out() {
+        let node = |id: &str, label: &str, parent: &str| json!({"id": id, "label": label, "shape": "step", "parent": parent});
+        let answer = json!({"kind": "mindmap", "title": "Trip", "nodes": [
+            node("a", "Japan", ""), node("b", "Tokyo", "a"), node("c", "Shibuya", "b"), node("d", "Ramen", "c"),
+            node("e", "Egg", "f"), node("f", "Chicken", "e"),
+            node("g", "", ""), node("h", "Unnamed's child", "g")]});
+        let d = diagram(&answer).unwrap();
+        assert_eq!(d.mermaid, "mindmap\n  root((Trip))\n    Japan\n      Tokyo\n        Shibuya\n");
+        assert_eq!(d.left_out, ["\"Ramen\": more than three levels deep", "\"Egg\": its parents go round in a circle",
+                                "\"Chicken\": its parents go round in a circle", "\"Unnamed's child\": under a topic with no name"]);
     }
 
     #[test]

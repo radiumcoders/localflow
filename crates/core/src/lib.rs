@@ -56,14 +56,13 @@ pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T> {
 pub struct Localflow {
     pub cfg: Config,
     /// The local model, once loaded; freed with this Localflow.
+    /// (The diagram model is loaded in its place for a dictation that asks
+    /// for a diagram, and freed once it has drawn.)
     engine: Mutex<Option<localflow_llm::Model>>,
-    /// The diagram model, loaded (in the cleanup model's place) for a
-    /// dictation that asks for a diagram.
-    diagram_engine: Mutex<Option<localflow_llm::Model>>,
 }
 
 impl Localflow {
     pub fn new(cfg: Config) -> Localflow {
-        Localflow { cfg, engine: Mutex::new(None), diagram_engine: Mutex::new(None) }
+        Localflow { cfg, engine: Mutex::new(None) }
     }
 }

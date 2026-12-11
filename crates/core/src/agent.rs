@@ -59,7 +59,12 @@ pub fn command(said: &str, agent: &str) -> Option<Command> {
             })
         }
         "send" | "send it" | "submit" | "submit it" | "enter" | "press enter" => Command::Send,
-        _ => return None,
+        // "Now send it.", "Go ahead and send it.": a closing "send it" with
+        // nothing before it. As a prompt it would paste nothing and never send.
+        words => match split_send(words) {
+            (rest, true) if rest.trim().is_empty() => Command::Send,
+            _ => return None,
+        },
     })
 }
 
@@ -102,15 +107,28 @@ static SEND: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Words that make a "send it" right after them part of the sentence:
+/// "before I send it", "the page users submit this from", "ready to send it".
+const IN_THE_SENTENCE: &[&str] = &[
+    "i", "we", "you", "they", "he", "she", "someone", "users", "people", "who", "to", "will", "can", "could",
+    "should", "would", "must", "might", "may", "not", "never", "don't", "won't", "can't", "i'll", "we'll", "you'll",
+    "they'll", "i'd", "we'd", "you'd", "they'd",
+];
+
 /// The dictation without a closing "send it", and whether it had one.
 pub fn split_send(said: &str) -> (String, bool) {
-    match SEND.captures(said) {
-        Some(c) => {
-            let quiet = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
-            (format!("{}{quiet}", &said[..c.get(0).unwrap().start()]), true)
-        }
-        None => (said.to_string(), false),
+    let Some(c) = SEND.captures(said) else { return (said.to_string(), false) };
+    let start = c.get(0).unwrap().start();
+    // Only spaces between it and such a word: the same sentence (after a
+    // comma or a full stop, "send it" is still asked for).
+    let matched = &said[start..];
+    let gap = &matched[..matched.find(char::is_alphanumeric).unwrap_or(matched.len())];
+    let before = said[..start].split_whitespace().next_back().unwrap_or("").to_lowercase().replace('’', "'");
+    if gap.chars().all(char::is_whitespace) && IN_THE_SENTENCE.contains(&before.as_str()) {
+        return (said.to_string(), false);
     }
+    let quiet = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+    (format!("{}{quiet}", &said[..start]), true)
 }
 
 #[cfg(test)]
@@ -131,14 +149,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_send_is_the_send_command() {
+        for said in ["Now send it.", "Send it now.", "Go ahead and send it.", "Send that.", "then submit",
+                     "Okay, now send it.", "Please submit this."] {
+            assert_eq!(command(said, "claude"), Some(Command::Send), "{said}");
+        }
+        for prompt in ["Fix the login bug and send it.", "I send it", "Send it to the API."] {
+            assert_eq!(command(prompt, "claude"), None, "{prompt}");
+        }
+    }
+
+    #[test]
     fn send_at_the_end() {
         assert_eq!(split_send("Fix the login bug, and send it."), ("Fix the login bug".into(), true));
         assert_eq!(split_send("fix the login bug send it"), ("fix the login bug".into(), true));
         assert_eq!(split_send("Run the tests and send."), ("Run the tests".into(), true));
         assert_eq!(split_send("Rename it. Submit that now!"), ("Rename it".into(), true));
         assert_eq!(split_send("check it <quiet>okay send it</quiet>"), ("check it <quiet></quiet>".into(), true));
+        // After a full stop, "send it" is asked for whatever word came before.
+        assert_eq!(split_send("Fix it like you said you would. Send it."), ("Fix it like you said you would".into(), true));
         for prompt in ["Fix the form users submit.", "Write the email I want to send.", "Send it to the API and log it.",
-                       "Don't resend it"] {
+                       "Don't resend it", "Check the draft before I send it.",
+                       "Add a confirm step before users submit this.", "Wait until we send it", "Make it easy to submit it",
+                       "Ask them, and when they’re done, they'll send it."] {
             assert_eq!(split_send(prompt), (prompt.into(), false), "{prompt}");
         }
     }
