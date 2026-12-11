@@ -482,12 +482,13 @@ properties of long dictation). After a new model, run `localflow --eval`.
 ## Testing
 
 `cargo test --workspace` needs no model, microphone or network. CI
-(`.github/workflows/ci.yml`) runs it, clippy, and `cargo xtask e2e` on fresh
+(`.github/workflows/ci.yml`, on pull requests and master) runs it, clippy, and `cargo xtask e2e` on fresh
 Linux, macOS and Windows machines: it speaks a sentence with the OS's
 text-to-speech and dictates it, through the hotkey (Linux: `start`/`stop`),
 the pill, our speech engine, the cleanup model and the paste, into a
 text box in another process; only the microphone is replaced by the WAV. The
-package workflow builds the `.msi`, both `.dmg`s and the AppImage, and
+package workflow (on master, `v*` tags, and pull requests that change the
+build or packaging) builds the `.msi`, both `.dmg`s and the AppImage, and
 `cargo xtask installed` installs each on a fresh machine, checks it, dictates
 with it and removes it. CI machines have no microphone, so recording itself is
 what `localflow --selftest` checks on yours.

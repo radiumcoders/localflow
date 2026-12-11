@@ -4,10 +4,49 @@ name: package
 # Intel) and the Linux AppImage with `cargo xtask package`, install each on a
 # fresh machine and check the installed app (`cargo xtask installed`). A v*
 # tag also publishes them as a GitHub release.
+#
+# On master, v* tags, by hand, and pull requests that change how the app is
+# built, packaged, installed or started (setup.rs, platform.rs, main.rs,
+# session.rs, selftest.rs, cli.rs, hotkey.rs: the background app, the login
+# item, the AppImage's own copy, the hotkey and the self-test, which only
+# these checks run installed); ci covers the rest of the code on every pull
+# request. ci builds without LTO,
+# so an LTO-only problem shows here, on master.
 
 on:
   push:
+    branches: [master]
+    tags: ['v*']
+    # As ci's: not for the docs or the video alone (tags aren't filtered).
+    paths: ['**', '!**.md', '!video/**', 'THIRD_PARTY_LICENSES.md']
+  pull_request:
+    paths:
+      - .github/workflows/package.yml
+      - .cargo/**
+      - pkg/**
+      - crates/xtask/**
+      - crates/*/build.rs
+      - crates/*/Cargo.toml
+      - crates/llm/native/**
+      - crates/llm/llama.cpp
+      - crates/app/src/setup.rs
+      - crates/app/src/platform.rs
+      - crates/app/src/main.rs
+      - crates/app/src/session.rs
+      - crates/app/src/selftest.rs
+      - crates/app/src/cli.rs
+      - crates/desktop/src/hotkey.rs
+      - .gitmodules
+      - Cargo.toml
+      - Cargo.lock
+      - about.toml
+      - about.hbs
+      - THIRD_PARTY_LICENSES.md   # packaged with the app
   workflow_dispatch:
+
+concurrency:
+  group: package-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: write
@@ -36,6 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v2-portable-ggml
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # localflow's own cleanup model, which setup downloads (and runs
       # in-process) in the installed-app checks below.
       - uses: actions/cache@v4
