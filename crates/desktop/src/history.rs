@@ -30,7 +30,8 @@ pub struct Entry {
     /// What went out: the cleaned text, a snippet's text, a diagram's
     /// Mermaid, or the keys a command pressed.
     pub text: String,
-    /// "pasted", "sent", "copied" (left on the clipboard), "command",
+    /// "pasted", "sent", "copied" (left on the clipboard), "not pasted" (the
+    /// clipboard couldn't be set), "command",
     /// "snippet" (a snippet's text, pasted) or "diagram" (a drawn diagram,
     /// pasted; `text` is its Mermaid).
     pub outcome: String,

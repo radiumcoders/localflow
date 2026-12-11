@@ -32,7 +32,7 @@ fn learn_key() {
     let config = temp("key");
     let lf = localflow(config.clone(), &[]);
     let last = "Push it to git hub and ask Claw.";
-    assert_eq!(learn_from(&lf, last, vec!["".into(), "Something else entirely here".into()]), "Select the text you fixed");
+    assert_eq!(learn_from(&lf, last, vec!["".into(), "Something else entirely here".into()]), "Select or copy the text you fixed");
     assert_eq!(learn_from(&lf, last, vec![last.into()]), "No changed words found");
     assert_eq!(learn_from(&lf, last, vec!["  ".into(), "Push it to GitHub and ask Claw.".into()]), "Learned: git hub → GitHub");
     assert_eq!(learn_from(&lf, last, vec!["Push it to GitHub and ask Claw.".into()]), "Already learned");

@@ -63,11 +63,6 @@ pub fn editor_base() -> PathBuf {
     }
 }
 
-/// An editor's state database (open folders, Cursor's chat history).
-pub fn editor_state_db(base: &Path, name: &str) -> PathBuf {
-    base.join(name).join("User/globalStorage/state.vscdb")
-}
-
 /// Open a database other apps are writing, read-only, waiting briefly if it's busy.
 pub(crate) fn open_db(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::OpenFlags;
@@ -229,14 +224,21 @@ fn windows_exe_name(exe: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
-/// The processes started from `pid`, newest first.
+/// The processes started from `pid`, newest first. Each once: Windows keeps
+/// a parent's id after it exits, so a reused id can make a loop.
 fn descendants(pid: u32, procs: &HashMap<u32, (u32, String)>) -> Vec<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (&p, (parent, _)) in procs {
-        children.entry(*parent).or_default().push(p);
+        if p != *parent {
+            children.entry(*parent).or_default().push(p);
+        }
     }
+    let mut seen = HashSet::from([pid]);
     let (mut under, mut todo) = (vec![], children.get(&pid).cloned().unwrap_or_default());
     while let Some(p) = todo.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
         under.push(p);
         todo.extend(children.get(&p).into_iter().flatten());
     }
@@ -587,6 +589,13 @@ mod tests {
         .collect();
         assert_eq!(descendants(10, &procs), [13, 12, 11]);
         assert!(descendants(20, &procs).is_empty());
+        // Reused ids (Windows): a loop, and a process its own parent. Each once.
+        let procs: HashMap<u32, (u32, String)> =
+            [(30, (32, "a".to_string())), (31, (30, "b".to_string())), (32, (31, "c".to_string())), (33, (33, "d".to_string()))]
+                .into_iter()
+                .collect();
+        assert_eq!(descendants(30, &procs), [32, 31]);
+        assert!(descendants(33, &procs).is_empty());
         assert_eq!(windows_exe_name("Claude.EXE"), "claude");
         assert_eq!(windows_exe_name("node"), "node");
         // This test's own process runs no agent, until it starts one: any

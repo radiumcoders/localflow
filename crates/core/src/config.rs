@@ -115,7 +115,7 @@ impl Config {
         Config {
             cleanup_haiku: var("LOCALFLOW_CLEANUP").is_some_and(|c| c.trim() == crate::diagram::HAIKU),
             cleanup_gpu: gpu(var("LOCALFLOW_CLEANUP_GPU")),
-            speech_model: var("LOCALFLOW_SPEECH_MODEL").filter(|m| !m.is_empty()),
+            speech_model: var("LOCALFLOW_SPEECH_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
             speech_gpu: gpu(var("LOCALFLOW_SPEECH_GPU")),
             mic: var("LOCALFLOW_MIC").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
             submit: Submit::parse(var("LOCALFLOW_SUBMIT").as_deref()),

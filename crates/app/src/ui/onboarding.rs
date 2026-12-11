@@ -19,7 +19,7 @@ use localflow_core::local::MODEL;
 use localflow_core::{Config, Localflow, Secret, config_dir, diagram};
 use localflow_speech::models;
 
-use super::jobs::{Job, Jobs};
+use super::jobs::{Job, Jobs, MODEL_KEY, speech_key};
 use super::look::{self, Palette, SOFT, SPRING, band, dashes, dot_grid, ghost_button, primary_button, secondary_button, spring};
 use super::settings::{after_save, check_cleanup, key_input, key_note, key_row, write_settings};
 
@@ -155,14 +155,15 @@ enum Mic {
     Failed(String),
 }
 
-fn speech_key(id: &str) -> String {
-    format!("speech:{id}")
+/// A cleanup with Claude Haiku and `key` (as typed; "" for the saved one), in
+/// Jobs: each key's test has its own, so a result is only ever shown under
+/// the key it tested, and a new key's test needn't wait for the last one.
+fn tested_key(key: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    key.hash(&mut h);
+    format!("cleanup-test:{:x}", h.finish())
 }
-
-/// The cleanup model's download, in Jobs.
-const MODEL_KEY: &str = "cleanup-model";
-/// A cleanup with Claude Haiku and the key you typed, in Jobs.
-const TEST_KEY: &str = "cleanup-test";
 
 /// This build runs the models on a GPU (Metal, or Vulkan when built with it;
 /// the Linux and Windows installers are).
@@ -170,7 +171,7 @@ const GPU_BUILD: bool = cfg!(any(target_os = "macos", feature = "vulkan"));
 
 /// The cleanup model's download: a bar, what it is, how far.
 fn job_progress(job: &Job, p: &Palette) -> Div {
-    let known = matches!(job, Job::Running(_, total, _) if *total > 0);
+    let known = matches!(job, Job::Running(_, total) if *total > 0);
     div()
         .flex()
         .items_center()
@@ -199,9 +200,6 @@ pub struct Onboarding {
     anthropic_key: Entity<InputState>,
     /// A key is saved (or set in the environment).
     has_key: bool,
-    /// What the key field held when Test was last pressed: its result is
-    /// shown until you type another key.
-    tested: Option<String>,
     /// localflow-clean, or the .gguf file the env file names.
     local_model: String,
     mic: Mic,
@@ -271,7 +269,6 @@ impl Onboarding {
             haiku,
             anthropic_key,
             has_key,
-            tested: None,
             local_model,
             mic: Mic::Unasked,
             accessibility: localflow_desktop::accessibility_allowed(),
@@ -289,8 +286,17 @@ impl Onboarding {
         self.platform.steps()[self.index]
     }
 
-    fn pick(&self) -> &'static Pick {
-        PICKS.iter().find(|p| p.id == self.speech).unwrap_or(&PICKS[self.recommended()])
+    /// The speech model chosen: a pick, or the one set up already when it
+    /// isn't a pick (tiny.en, from the settings) but is downloaded, so going
+    /// through again doesn't swap it; else the recommended pick.
+    fn speech_id(&self) -> &'static str {
+        let listed = PICKS.iter().any(|p| p.id == self.speech);
+        if listed || models::installed(self.speech) { self.speech } else { PICKS[self.recommended()].id }
+    }
+
+    fn speech_name(&self) -> &'static str {
+        let id = self.speech_id();
+        PICKS.iter().find(|p| p.id == id).map(|p| p.name).or_else(|| models::find(id).map(|m| m.name)).unwrap_or(id)
     }
 
     /// Which of the picks suits this computer.
@@ -300,11 +306,11 @@ impl Onboarding {
     }
 
     fn speech_job(&self, cx: &App) -> Option<Job> {
-        Jobs::get(&speech_key(self.pick().id), cx)
+        Jobs::get(&speech_key(self.speech_id()), cx)
     }
 
     fn speech_ready(&self) -> bool {
-        models::installed(self.pick().id)
+        models::installed(self.speech_id())
     }
 
     fn local_ready(&self) -> bool {
@@ -342,8 +348,7 @@ impl Onboarding {
             cfg.anthropic_key = Some(Secret(typed.clone()));
         }
         let lf = Localflow::new(cfg);
-        self.tested = Some(typed);
-        Jobs::start(TEST_KEY, cx, move |_| check_cleanup(&lf).map(|_| ()));
+        Jobs::start(tested_key(&typed), cx, move |_| check_cleanup(&lf).map(|_| ()));
         cx.notify();
     }
 
@@ -352,7 +357,7 @@ impl Onboarding {
         vec![
             ("LOCALFLOW_CLEANUP", self.haiku.then(|| diagram::HAIKU.into())),
             ("LOCALFLOW_MODEL", (self.local_model != MODEL.id).then(|| self.local_model.clone())),
-            ("LOCALFLOW_SPEECH_MODEL", Some(self.pick().id.to_string())),
+            ("LOCALFLOW_SPEECH_MODEL", Some(self.speech_id().to_string())),
             // From before localflow ran only its own model.
             ("LOCALFLOW_API_URL", None),
             ("LOCALFLOW_API_KEY", None),
@@ -405,7 +410,7 @@ impl Onboarding {
     fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.step() {
             Step::Speech => {
-                let id = self.pick().id;
+                let id = self.speech_id();
                 if !models::installed(id) {
                     Jobs::start(speech_key(id), cx, move |progress| {
                         models::download(id, progress, &AtomicBool::new(false)).map(|_| ()).map_err(|e| e.to_string())
@@ -640,7 +645,7 @@ impl Onboarding {
     }
 
     fn speech(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let chosen = self.pick().id;
+        let chosen = self.speech_id();
         let recommended = self.recommended();
         let cells = PICKS
             .iter()
@@ -692,6 +697,10 @@ impl Onboarding {
                     .flex_col()
                     .gap(px(20.))
                     .child(band(cells, p))
+                    // Yours isn't one of these: it stays unless you pick one.
+                    .when(!PICKS.iter().any(|p| p.id == chosen), |d| {
+                        d.child(note("check", format!("Keeping {}, the model you use now. Pick one to change it.", self.speech_name()), p))
+                    })
                     .child(note("cpu", if GPU_BUILD { "Runs on your GPU when there is one, and loads only while it transcribes." } else { "Runs on the CPU for now, and loads only while it transcribes." }, p)),
             )
     }
@@ -764,8 +773,8 @@ impl Onboarding {
 
     /// Claude Haiku's side of the cleanup step: your API key, and a test of it.
     fn haiku_detail(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        // The last test's result, while the field still holds what was tested.
-        let job = Jobs::get(TEST_KEY, cx).filter(|_| self.tested.as_deref() == Some(self.typed(cx).as_str()));
+        // The test of the key the field holds now, if it had one.
+        let job = Jobs::get(&tested_key(&self.typed(cx)), cx);
         let busy = matches!(job, Some(Job::Running(..)));
         let ready = self.key_ready(cx) && !busy;
         let result = match job {
@@ -1018,7 +1027,6 @@ impl Onboarding {
     }
 
     fn done(&self, p: &Palette, cx: &App) -> Div {
-        let pick = self.pick();
         let speech_note = match self.speech_job(cx) {
             Some(job @ Job::Running(..)) => format!("Downloading · {}%", (job.fraction() * 100.) as u32),
             Some(Job::Failed(_)) => "Didn't download".to_string(),
@@ -1038,7 +1046,7 @@ impl Onboarding {
         };
         let cleanup = if self.haiku { ("Claude Haiku 5.5".to_string(), "With your API key".to_string()) } else { (MODEL.id.to_string(), cleanup_note) };
         let cells = [
-            ("Speech", pick.name.to_string(), speech_note),
+            ("Speech", self.speech_name().to_string(), speech_note),
             ("Cleanup", cleanup.0, cleanup.1),
             ("Keys", keys.0.to_string(), keys.1.to_string()),
         ]
@@ -1154,7 +1162,7 @@ impl Onboarding {
                         .items_center()
                         .gap(px(10.))
                         .child(progress_bar(job.fraction(), p))
-                        .child(format!("Downloading {}", self.pick().name))
+                        .child(format!("Downloading {}", self.speech_name()))
                         .child(mono(format!("{}%", (job.fraction() * 100.) as u32), p)),
                 ),
                 Some(Job::Failed(e)) => Some(div().text_color(p.record).child(format!("The speech model didn't download: {e}"))),

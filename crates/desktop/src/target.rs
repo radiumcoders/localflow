@@ -87,9 +87,16 @@ pub fn foreground() -> Option<String> {
 }
 
 static TERMINALS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)term|kitty|alacritty|ghostty|konsole|tilix|wezterm|foot|iterm|warp|tabby|^cmd\.exe$|powershell|pwsh|mintty")
-        .unwrap()
+    Regex::new(
+        r"(?i)term|kitty|alacritty|ghostty|konsole|tilix|wezterm|foot|iterm|warp|tabby|^cmd\.exe$|powershell|pwsh|mintty|conhost|openconsole",
+    )
+    .unwrap()
 });
+
+/// A terminal, by the app (program file on Windows: "WindowsTerminal.exe").
+pub(crate) fn is_terminal(app: &str) -> bool {
+    TERMINALS.is_match(app)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -130,7 +137,7 @@ impl Target {
         let app = window.app.to_lowercase();
         let kind = if editor_name(&app).is_some() {
             Kind::Editor
-        } else if TERMINALS.is_match(&app) || window.tags.iter().any(|t| t.starts_with("terminal")) {
+        } else if is_terminal(&app) || window.tags.iter().any(|t| t.starts_with("terminal")) {
             Kind::Terminal
         } else {
             Kind::Other
@@ -211,8 +218,7 @@ pub fn deliverable(text: &str, target: Option<&Target>, offered: &[String]) -> V
 }
 
 /// Paste the cleaned text where the dictation started (see `deliverable`).
-/// False when the paste keys couldn't be sent (the text is on the clipboard).
-pub fn deliver(text: &str, target: Option<&Target>, offered: &[String]) -> bool {
+pub fn deliver(text: &str, target: Option<&Target>, offered: &[String]) -> crate::paste::Pasted {
     match deliverable(text, target, offered).as_slice() {
         [Part::Text(text)] => crate::paste::paste_text(text),
         parts => crate::paste::paste_parts(parts),
@@ -261,6 +267,8 @@ mod tests {
         assert_eq!(kind("Cursor", &[]), Kind::Editor);
         assert_eq!(kind("com.mitchellh.ghostty", &[]), Kind::Terminal);
         assert_eq!(kind("WindowsTerminal.exe", &[]), Kind::Terminal);
+        assert_eq!(kind("OpenConsole.exe", &[]), Kind::Terminal);
+        assert_eq!(kind("conhost.exe", &[]), Kind::Terminal);
         assert_eq!(kind("whatever", &["terminal*"]), Kind::Terminal);
         assert_eq!(kind("brave-browser", &[]), Kind::Other);
     }

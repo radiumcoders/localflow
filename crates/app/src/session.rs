@@ -133,11 +133,15 @@ fn listen() {
     let (tx, events) = mpsc::channel();
     let started = Instant::now();
     let mut keys = HotkeyController::new(
-        || {
-            make_run_dir().map_err(|e| e.to_string())?;
-            let child = spawn(&["_session"]).map_err(|e| format!("couldn't start: {e}"))?;
-            let _ = std::fs::write(run_dir().join("current"), child.id().to_string());
-            Ok(Session(child))
+        || match start_session(&["_session"]) {
+            Ok(Some(child)) => Ok(Session(child)),
+            // One this app didn't start (`localflow toggle`, or one left
+            // running when the app restarted): stop it rather than wait on it.
+            Ok(None) => {
+                let _ = signal("stop");
+                Err("Stopped the dictation already running".into())
+            }
+            Err(e) => Err(format!("couldn't start: {e}")),
         },
         |Session(mut child)| {
             let _ = std::fs::write(run_dir().join(format!("stop-{}", child.id())), "");
@@ -191,31 +195,65 @@ pub fn run_message(args: &[String]) -> ExitCode {
 // --- Linux: one process per dictation ---------------------------------------------
 
 fn session_pid() -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(run_dir().join("current")).ok()?.trim().parse().ok()?;
-    alive(pid).then_some(pid)
+    let current = run_dir().join("current");
+    let pid: u32 = std::fs::read_to_string(&current).ok()?.trim().parse().ok()?;
+    let written = std::fs::metadata(&current).and_then(|m| m.modified()).ok();
+    alive(pid, written).then_some(pid)
 }
 
-fn alive(pid: u32) -> bool {
+/// Running, and a localflow session: one that crashed leaves `current`
+/// behind (`written` then), and its number can be some other program's by
+/// now.
+fn alive(pid: u32, written: Option<std::time::SystemTime>) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return false;
         }
         let mut code = 0u32;
         let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        // Ours: the same program (Windows has no command line to read).
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let image = (QueryFullProcessImageNameW(h, 0, name.as_mut_ptr(), &mut len) != 0)
+            .then(|| std::path::PathBuf::from(String::from_utf16_lossy(&name[..len as usize])));
+        // And started before `current` was written: a number used again later
+        // (another localflow window's, say) isn't the session's.
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut t1, mut t2, mut t3) = (zero, zero, zero, zero);
+        let started = (GetProcessTimes(h, &mut created, &mut t1, &mut t2, &mut t3) != 0).then(|| {
+            // 100 ns ticks since 1601.
+            let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            std::time::UNIX_EPOCH + Duration::from_nanos(ticks.saturating_sub(116_444_736_000_000_000) * 100)
+        });
         CloseHandle(h);
-        running
+        let file = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let before = match (started, written) {
+            (Some(started), Some(written)) => started <= written + Duration::from_secs(2),
+            _ => true,
+        };
+        running && before && image.is_some_and(|image| file(&image).is_some() && file(&image) == file(&me()))
     }
     #[cfg(not(windows))]
-    if cfg!(target_os = "linux") {
-        // And ours: a session that crashed leaves `current` behind, and the
-        // number can be some other program's by now.
+    let _ = written;
+    #[cfg(target_os = "linux")]
+    {
         std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.windows(8).any(|w| w == b"_session"))
-    } else {
-        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("ps")
+            .args(["-o", "args=", "-p", &pid.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stdout.windows(8).any(|w| w == b"_session"))
     }
 }
 
@@ -233,14 +271,33 @@ fn spawn(args: &[&str]) -> std::io::Result<Child> {
 }
 
 pub fn start(raw: bool) -> ExitCode {
-    if make_run_dir().is_err() || session_pid().is_some() {
-        return ExitCode::SUCCESS;
+    start_or_stop(raw, false)
+}
+
+/// Start a session (`args`) unless one runs (None). Under a lock on a file
+/// in the run dir, so two quick presses (the hotkey's, `localflow toggle`'s)
+/// can't both find none running and start two: the second waits until the
+/// first has written `current`. The system lets go of a lock when its
+/// process exits, so a crash leaves none.
+fn start_session(args: &[&str]) -> std::io::Result<Option<Child>> {
+    let dir = make_run_dir()?;
+    let lock = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join("start.lock"));
+    // A file system without locks: start as before.
+    let _held = lock.ok().filter(|f| f.lock().is_ok());
+    if session_pid().is_some() {
+        return Ok(None);
     }
-    match spawn(if raw { &["_session", "raw"] } else { &["_session"] }) {
-        Ok(child) => {
-            let _ = std::fs::write(run_dir().join("current"), child.id().to_string());
-            ExitCode::SUCCESS
-        }
+    let child = spawn(args)?;
+    let _ = std::fs::write(dir.join("current"), child.id().to_string());
+    Ok(Some(child))
+}
+
+/// Start a session unless one runs; then `toggle` stops it.
+fn start_or_stop(raw: bool, toggle: bool) -> ExitCode {
+    match start_session(if raw { &["_session", "raw"] } else { &["_session"] }) {
+        Ok(Some(_)) => ExitCode::SUCCESS,
+        Ok(None) if toggle => signal("stop"),
+        Ok(None) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("localflow: couldn't start: {e}");
             ExitCode::FAILURE
@@ -262,7 +319,7 @@ pub fn signal(what: &str) -> ExitCode {
 }
 
 pub fn toggle(raw: bool) -> ExitCode {
-    if session_pid().is_some() { signal("stop") } else { start(raw) }
+    start_or_stop(raw, true)
 }
 
 /// The session process `start` spawns: records right away, then shows the

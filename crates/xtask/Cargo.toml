@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
+# appimagetool's download, in code built only on unix.
+[target.'cfg(unix)'.dependencies]
 ureq = "2.12"
 
 [target.'cfg(windows)'.dependencies]

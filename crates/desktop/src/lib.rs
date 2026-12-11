@@ -12,6 +12,8 @@ pub mod paths;
 pub mod project;
 pub mod target;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod handoff;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]

@@ -27,28 +27,81 @@ pub fn state_dir() -> PathBuf {
 }
 
 /// Per-session files (the running session, stop/cancel requests, the last
-/// dictation): somewhere only you can read and that a reboot clears.
+/// dictation): somewhere only you can read and that a reboot clears. In a
+/// shared folder (/tmp, without XDG_RUNTIME_DIR) the name has your user id,
+/// and a folder there that isn't yours alone isn't used: then it's under
+/// the state folder.
 pub fn run_dir() -> PathBuf {
-    let base = if cfg!(target_os = "linux") {
-        env("XDG_RUNTIME_DIR").unwrap_or_else(std::env::temp_dir)
+    let runtime = if cfg!(target_os = "linux") {
+        env("XDG_RUNTIME_DIR")
     } else if cfg!(target_os = "macos") {
-        env("TMPDIR").unwrap_or_else(|| "/tmp".into())
+        env("TMPDIR")
     } else {
-        std::env::temp_dir()
+        None
     };
-    base.join("localflow-dictate")
-}
-
-/// The run folder, created (only you can enter it on Unix).
-pub fn make_run_dir() -> std::io::Result<PathBuf> {
-    let dir = run_dir();
-    std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let Some(uid) = my_uid() else { return state_dir().join("run") };
+        let dir = match runtime {
+            Some(base) => base.join("localflow-dictate"),
+            None => std::env::temp_dir().join(format!("localflow-dictate-{uid}")),
+        };
+        if private_or_missing(&dir, uid) { dir } else { state_dir().join("run") }
     }
+    #[cfg(not(unix))]
+    runtime.unwrap_or_else(std::env::temp_dir).join("localflow-dictate")
+}
+
+/// The run folder, created (only you can enter it on Unix: a folder someone
+/// else made, or a link, is refused).
+pub fn make_run_dir() -> std::io::Result<PathBuf> {
+    let dir = run_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || my_uid().is_some_and(|uid| uid != meta.uid()) {
+            return Err(std::io::Error::other(format!("{} isn't a folder of yours", dir.display())));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// Your user id (no libc): the owner of a file just made, or of your home.
+#[cfg(unix)]
+fn my_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let probe = std::env::temp_dir().join(format!(".localflow-uid-{}-{nanos}", std::process::id()));
+        let made = OpenOptions::new().write(true).create_new(true).open(&probe).and_then(|f| f.metadata());
+        let _ = std::fs::remove_file(&probe);
+        made.or_else(|_| std::fs::metadata(home())).ok().map(|m| m.uid())
+    })
+}
+
+/// Not there yet, or a real folder (not a link) of `uid`'s that only they
+/// can enter.
+#[cfg(unix)]
+fn private_or_missing(dir: &std::path::Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) => m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 pub fn log_file() -> PathBuf {

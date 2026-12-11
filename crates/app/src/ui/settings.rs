@@ -4,7 +4,6 @@
 //! (`localflow_core::Config`).
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use gpui_kit::component::input::{Input, InputState};
@@ -19,6 +18,7 @@ use localflow_core::local::MODEL;
 use localflow_core::{Config, Localflow, Secret, save_anthropic_key, save_settings};
 use localflow_speech::{Microphone, microphones, models};
 
+use super::jobs::{self, Jobs, MODEL_KEY, diagram_key, speech_key};
 use super::look::{self, Palette};
 
 const SUBMIT: &[(&str, &str)] = &[("When you say \"send it\"", "said"), ("Always", "always"), ("Never", "never")];
@@ -102,8 +102,11 @@ pub fn open(cx: &mut App) {
 pub struct SettingsView {
     cfg: Config,
     speech_model: &'static str,
-    downloads: Vec<(&'static str, Job, Arc<AtomicBool>)>,
     gpu: bool,
+    /// The GPU switch as last saved (or read): one switch stands for both GPU
+    /// settings, so they're written only when it's moved, and a
+    /// LOCALFLOW_CLEANUP_GPU=off set by hand stays otherwise.
+    gpu_saved: bool,
     mic: Choice,
     /// The microphone select's rows, as (label, LOCALFLOW_MIC).
     mics: Vec<(SharedString, Option<String>)>,
@@ -111,8 +114,6 @@ pub struct SettingsView {
     cleanup_haiku: bool,
     /// localflow-clean, or the .gguf file the env file names.
     local_model: String,
-    /// The cleanup model's download.
-    fetch: Job,
     check: Job,
     /// What draws diagrams: an id from diagram::MODELS, a .gguf file, or "off".
     diagram_model: String,
@@ -153,9 +154,11 @@ fn pick(items: &[(&'static str, &'static str)], value: &str) -> &'static str {
 /// default, then the microphones there are, then the saved one when it isn't
 /// there now, so saving with the headset unplugged doesn't forget it.
 fn mic_rows(saved: Option<&str>, mics: Vec<Microphone>) -> Vec<(SharedString, Option<String>)> {
-    let missing = saved.filter(|s| !mics.iter().any(|m| m.id == *s)).map(|s| (format!("{s} (not available)").into(), Some(s.to_string())));
+    // Ids compared trimmed, as recording finds the microphone.
+    let saved = saved.map(str::trim).filter(|s| !s.is_empty());
+    let missing = saved.filter(|s| !mics.iter().any(|m| m.id.trim() == *s)).map(|s| (format!("{s} (not available)").into(), Some(s.to_string())));
     let mut rows = vec![(SharedString::from("System default"), None)];
-    rows.extend(mics.into_iter().map(|m| (m.name.into(), Some(m.id))));
+    rows.extend(mics.into_iter().map(|m| (m.name.into(), Some(m.id.trim().to_string()))));
     rows.extend(missing);
     rows
 }
@@ -175,13 +178,12 @@ impl SettingsView {
 
         let view = SettingsView {
             speech_model: models::resolve(cfg.speech_model.as_deref()).id,
-            downloads: vec![],
             gpu: cfg.speech_gpu,
+            gpu_saved: cfg.speech_gpu,
             mic: cx.new(|cx| SelectState::new(SearchableVec::new(labels), Some(IndexPath::new(mic)), window, cx)),
             mics,
             cleanup_haiku: cfg.cleanup_haiku,
             local_model,
-            fetch: Job::Idle,
             check: Job::Idle,
             diagram_model: cfg.diagram_model.clone(),
             drawn: Job::Idle,
@@ -194,6 +196,8 @@ impl SettingsView {
             copied: false,
             cfg,
         };
+        // The downloads run in Jobs, to finish after the window closes.
+        cx.observe_global::<Jobs>(|_, cx| cx.notify()).detach();
         cx.observe_window_appearance(window, |_, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             look::apply_theme(cx);
@@ -210,13 +214,11 @@ impl SettingsView {
 
     /// The settings as chosen in the window, as env-file changes.
     fn changes(&self, cx: &App) -> Vec<(&'static str, Option<String>)> {
-        vec![
+        let mut changes = vec![
             ("LOCALFLOW_CLEANUP", self.cleanup_haiku.then(|| diagram::HAIKU.into())),
             ("LOCALFLOW_MODEL", (self.local_model != MODEL.id).then(|| self.local_model.clone())),
             ("LOCALFLOW_SPEECH_MODEL", Some(self.speech_model.to_string())),
-            ("LOCALFLOW_SPEECH_GPU", (!self.gpu).then(|| "off".into())),
             ("LOCALFLOW_MIC", self.mic(cx)),
-            ("LOCALFLOW_CLEANUP_GPU", (!self.gpu).then(|| "off".into())),
             ("LOCALFLOW_SUBMIT", (self.submit != "said").then(|| self.submit.into())),
             ("LOCALFLOW_HISTORY", (!self.history).then(|| "off".into())),
             ("LOCALFLOW_DIAGRAM_MODEL", (self.diagram_model != diagram::MODELS[0].id).then(|| self.diagram_model.clone())),
@@ -227,7 +229,12 @@ impl SettingsView {
             ("LOCALFLOW_LANGUAGE", None),
             ("LOCALFLOW_ASIDES", None),
             ("LOCALFLOW_LEARN", None),
-        ]
+        ];
+        if self.gpu != self.gpu_saved {
+            let gpu = (!self.gpu).then(|| "off".to_string());
+            changes.extend([("LOCALFLOW_SPEECH_GPU", gpu.clone()), ("LOCALFLOW_CLEANUP_GPU", gpu)]);
+        }
+        changes
     }
 
     /// The cleanup engine as set up in the window (saved or not), for "Test".
@@ -258,7 +265,8 @@ impl SettingsView {
     }
 
     /// Run `work` on its own thread; it reports progress (done, total) and
-    /// then its result, which `set` stores in the view.
+    /// then its result, which `set` stores in the view. For the Test buttons,
+    /// which needn't outlive the window; downloads run in Jobs.
     fn job<R: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -305,38 +313,19 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Download a speech model, in Jobs: closing the window doesn't stop it.
     fn download(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.downloads.retain(|(d, _, _)| *d != id);
-        self.downloads.push((id, Job::Idle, cancel.clone()));
-        self.job(
-            cx,
-            move |progress| models::download(id, progress, &cancel).map(|_| ()).map_err(|e| e.to_string()),
-            move |this, job| {
-                if let Some(d) = this.downloads.iter_mut().find(|(d, _, _)| *d == id) {
-                    d.1 = job;
-                }
-            },
-            |_| "Downloaded".into(),
-        );
+        Jobs::start(speech_key(id), cx, move |progress| {
+            models::download(id, progress, &AtomicBool::new(false)).map(|_| ()).map_err(|e| e.to_string())
+        });
+        cx.notify();
     }
 
-    /// Download a diagram model.
+    /// Download a diagram model, in Jobs.
     fn download_diagram(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.downloads.retain(|(d, _, _)| *d != id);
-        self.downloads.push((id, Job::Idle, cancel.clone()));
         let cfg = Config { diagram_model: id.into(), ..self.cfg.clone() };
-        self.job(
-            cx,
-            move |progress| crate::cleanup_model::get_diagram_ready(&cfg, progress, &cancel),
-            move |this, job| {
-                if let Some(d) = this.downloads.iter_mut().find(|(d, _, _)| *d == id) {
-                    d.1 = job;
-                }
-            },
-            |_| "Downloaded".into(),
-        );
+        Jobs::start(diagram_key(id), cx, move |progress| crate::cleanup_model::get_diagram_ready(&cfg, progress, &AtomicBool::new(false)));
+        cx.notify();
     }
 
     /// Draw a small diagram with the diagram model as chosen here.
@@ -364,15 +353,11 @@ impl SettingsView {
         );
     }
 
-    /// Download the cleanup model.
+    /// Download the cleanup model, in Jobs.
     fn fetch(&mut self, cx: &mut Context<Self>) {
         let cfg = Config { model: self.local_model.clone(), ..self.cfg.clone() };
-        self.job(
-            cx,
-            move |progress| crate::cleanup_model::get_ready(&cfg, progress, &AtomicBool::new(false)),
-            |this, job| this.fetch = job,
-            |_| "Downloaded".into(),
-        );
+        Jobs::start(MODEL_KEY, cx, move |progress| crate::cleanup_model::get_ready(&cfg, progress, &AtomicBool::new(false)));
+        cx.notify();
     }
 
     fn test(&mut self, cx: &mut Context<Self>) {
@@ -389,6 +374,9 @@ impl SettingsView {
         let key = self.typed_key(cx);
         let saved = write_settings(&self.cfg.config_dir, &self.changes(cx), key.as_deref());
         self.has_key |= key.is_some() && saved.is_ok();
+        if saved.is_ok() {
+            self.gpu_saved = self.gpu;
+        }
         self.saved = match saved.and_then(|_| after_save()) {
             Ok(()) => Job::Done("Saved".into()),
             Err(e) => Job::Failed(format!("Couldn't save: {e}")),
@@ -436,6 +424,16 @@ pub(super) fn after_save() -> Result<(), String> {
         crate::setup::install_app(false)?;
     }
     Ok(())
+}
+
+/// A download's state in Jobs, as the settings show it.
+fn download_job(key: &str, cx: &App) -> Job {
+    match Jobs::get(key, cx) {
+        None => Job::Idle,
+        Some(jobs::Job::Running(done, total)) => Job::Running(Some((done, total))),
+        Some(jobs::Job::Done) => Job::Done("Downloaded".into()),
+        Some(jobs::Job::Failed(e)) => Job::Failed(e),
+    }
 }
 
 fn mb(bytes: u64) -> String {
@@ -567,10 +565,10 @@ impl SettingsView {
             .map(|(i, model)| {
                 let id = model.id;
                 let selected = self.speech_model == id;
-                let job = self.downloads.iter().find(|(d, _, _)| *d == id).map(|(_, j, _)| j.clone());
+                let job = download_job(&speech_key(id), cx);
                 let action: AnyElement = if models::installed(id) {
                     mono("Downloaded", p).into_any_element()
-                } else if let Some(job @ Job::Running(_)) = &job {
+                } else if let job @ Job::Running(_) = &job {
                     status(job, p).map_or_else(|| div().into_any_element(), |d| d.into_any_element())
                 } else {
                     look::secondary_button(SharedString::from(format!("get-{id}")), "Download", true, p)
@@ -614,12 +612,13 @@ impl SettingsView {
                                     }),
                             )
                             .child(div().text_size(px(12.)).text_color(p.dim).child(model.note))
-                            .children(if let Some(Job::Failed(e)) = &job { Some(div().text_size(px(12.)).text_color(p.record).child(e.clone())) } else { None }),
+                            .children(if let Job::Failed(e) = &job { Some(div().text_size(px(12.)).text_color(p.record).child(e.clone())) } else { None }),
                     )
                     .child(action)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.speech_model = id;
-                        if !models::installed(id) && !this.downloads.iter().any(|(d, j, _)| *d == id && matches!(j, Job::Running(_))) {
+                        // (Jobs doesn't start one that's running.)
+                        if !models::installed(id) {
                             this.download(id, cx);
                         }
                         cx.notify();
@@ -774,7 +773,8 @@ impl SettingsView {
             (false, true) => (p.faint, format!("{} isn't downloaded yet", MODEL.name)),
             (false, false) => (p.record, format!("{} doesn't exist", self.local_model)),
         };
-        let busy = matches!(self.fetch, Job::Running(_));
+        let fetch = download_job(MODEL_KEY, cx);
+        let busy = matches!(fetch, Job::Running(_));
         let status_line = div()
             .flex()
             .items_center()
@@ -799,7 +799,7 @@ impl SettingsView {
             .gap(px(12.))
             .child(status_line)
             .when(ours, |d| d.child(mono(format!("{} MB, runs inside localflow{}", MODEL.size_mb(), if cfg!(any(target_os = "macos", feature = "vulkan")) { ", on the GPU when there is one" } else { ", on the CPU for now" }), p)))
-            .children(status(&self.fetch, p))
+            .children(status(&fetch, p))
     }
 
     fn visualize(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -859,14 +859,14 @@ impl SettingsView {
                 let selected = self.diagram_model == id;
                 let (model, api) = (id != "off", id == diagram::HAIKU);
                 let here = !model || api || Config { diagram_model: id.into(), ..self.cfg.clone() }.diagram_model_installed();
-                let job = self.downloads.iter().find(|(d, _, _)| *d == id).map(|(_, j, _)| j.clone());
+                let job = download_job(&diagram_key(id), cx);
                 let action: AnyElement = if !model {
                     div().into_any_element()
                 } else if api {
                     mono(if self.has_key { "Key saved" } else { "Needs a key" }, p).into_any_element()
                 } else if here {
                     mono("Downloaded", p).into_any_element()
-                } else if let Some(job @ Job::Running(_)) = &job {
+                } else if let job @ Job::Running(_) = &job {
                     status(job, p).map_or_else(|| div().into_any_element(), |d| d.into_any_element())
                 } else {
                     look::secondary_button(SharedString::from(format!("get-{id}")), "Download", true, p)
@@ -907,13 +907,12 @@ impl SettingsView {
                                     .when(model, |d| d.child(mono(if api { "API".to_string() } else { format!("{size} MB") }, p))),
                             )
                             .child(div().text_size(px(12.)).text_color(p.dim).child(note))
-                            .children(if let Some(Job::Failed(e)) = &job { Some(div().text_size(px(12.)).text_color(p.record).child(e.clone())) } else { None }),
+                            .children(if let Job::Failed(e) = &job { Some(div().text_size(px(12.)).text_color(p.record).child(e.clone())) } else { None }),
                     )
                     .child(action)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.diagram_model = id.into();
-                        let busy = this.downloads.iter().any(|(d, j, _)| *d == id && matches!(j, Job::Running(_)));
-                        if model && !api && !here && !busy {
+                        if model && !api && !here {
                             this.download_diagram(id, cx);
                         }
                         cx.notify();
@@ -1207,5 +1206,8 @@ mod tests {
         let mut unplugged = there.clone();
         unplugged.push(row("AirPods Pro (not available)", Some("AirPods Pro")));
         assert_eq!(rows(Some("AirPods Pro")), unplugged);
+        // An id with spaces around it is the saved one (trimmed), not missing.
+        let spaced = mic_rows(Some("alsa_input.usb-Jabra"), vec![mic("alsa_input.usb-Jabra  ", "Jabra Evolve2 65")]);
+        assert_eq!(spaced.into_iter().map(|(_, m)| m).collect::<Vec<_>>(), vec![None, Some("alsa_input.usb-Jabra".to_string())]);
     }
 }

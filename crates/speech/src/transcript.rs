@@ -31,7 +31,7 @@ pub struct Transcript {
 /// as quiet. A dictation's own phrases stay within ~3 dB of each other
 /// (measured on real ones), leaning back or turning your head costs ~3-6 dB;
 /// muttering under your breath or a voice across the room, 12-25 dB.
-pub const QUIET_DROP_DB: f32 = 9.0;
+const QUIET_DROP_DB: f32 = 9.0;
 /// Less speech than this and there's no "main voice" to compare with.
 const MIN_SPEECH_S: f32 = 1.5;
 

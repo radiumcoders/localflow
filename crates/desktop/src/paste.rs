@@ -1,18 +1,35 @@
 //! Paste into the focused window: put the text on the clipboard, press the
 //! paste keys, then restore the clipboard a moment later. Pasting instead of
 //! typing keeps a list's newlines from pressing Enter. When the keys can't be
-//! sent, the text stays on the clipboard and these return false.
+//! sent, the text stays on the clipboard (Pasted::OnClipboard).
 
 use localflow_core::Part;
 
+/// How a paste went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pasted {
+    /// The paste keys were sent.
+    Yes,
+    /// The keys couldn't be sent: the text is on the clipboard, to paste
+    /// with Ctrl+V (Cmd+V).
+    OnClipboard,
+    /// Not even that: the clipboard couldn't be set (another program holds
+    /// it, or there's no tool to set it). Yours is put back if the paste
+    /// changed it.
+    No,
+    /// Some parts went in, then the clipboard couldn't be set for the next;
+    /// yours is put back.
+    Partly,
+}
+
 /// Paste `text` where you're typing.
-pub fn paste_text(text: &str) -> bool {
+pub fn paste_text(text: &str) -> Pasted {
     paste_parts(&[Part::Text(text.to_string())])
 }
 
 /// Paste parts in order: text, or a file (an absolute path) pasted as the
 /// file itself, an attachment. The clipboard is restored once, at the end.
-pub fn paste_parts(parts: &[Part]) -> bool {
+pub fn paste_parts(parts: &[Part]) -> Pasted {
     #[cfg(windows)]
     return crate::windows::paste(parts);
     #[cfg(target_os = "macos")]
@@ -68,17 +85,6 @@ pub fn clipboard_set(text: &str) -> bool {
     return crate::macos::clipboard_set(text);
     #[cfg(not(any(windows, target_os = "macos")))]
     linux::clipboard_set(text)
-}
-
-/// Put a file on the clipboard, as the file manager's Copy does; true if the
-/// clipboard then holds a file (the self-test's attachment check).
-pub fn clipboard_set_file(path: &std::path::Path) -> bool {
-    #[cfg(windows)]
-    return crate::windows::clipboard_set_file(path);
-    #[cfg(target_os = "macos")]
-    return crate::macos::clipboard_set_file(path);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    linux::clipboard_set_file(path)
 }
 
 /// VS Code-family editors: their chat panels (Claude Code's in Cursor) ignore
@@ -144,17 +150,39 @@ pub(crate) fn x11_key(class: &str, tags: &[String]) -> &'static str {
     }
 }
 
+/// Which of the clipboard's types (`wl-paste --list-types`) to keep and put
+/// back: a picture's; copied files' (a file manager's, which offers them as
+/// text too: kept as text, they'd paste as their paths); else plain text (a
+/// browser offers its HTML first, which would come back as markup); else the
+/// first.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+pub(crate) fn kept_type(types: &str) -> Option<&str> {
+    let types: Vec<&str> = types.lines().map(str::trim).filter(|t| !t.is_empty()).collect();
+    let has = |want: &str| types.iter().find(|t| t.eq_ignore_ascii_case(want)).copied();
+    types.iter().find(|t| t.starts_with("image/")).copied()
+        .or_else(|| has("x-special/gnome-copied-files"))
+        // A file manager's (a browser's link comes with its HTML).
+        .or_else(|| has("text/uri-list").filter(|_| has("text/html").is_none()))
+        .or_else(|| {
+            ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+                .iter()
+                .find_map(|want| types.iter().find(|t| t.eq_ignore_ascii_case(want)).copied())
+        })
+        .or_else(|| types.first().copied())
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 mod linux {
     //! wl-clipboard + wtype on Wayland, xclip (or xsel) + xdotool on X11.
 
     use std::io::Write;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use localflow_core::Part;
 
-    use super::{Key, wayland_keys, x11_key};
+    use super::{Key, Pasted, kept_type, wayland_keys, x11_key};
     use crate::project::file_uri;
     use crate::target::hyprland_window;
     use crate::{command, output, run, which};
@@ -185,20 +213,129 @@ mod linux {
         std::thread::sleep(Duration::from_millis(ms));
     }
 
-    /// Put the old clipboard back in a second, from a process of its own, so
-    /// it happens even if this one exits first.
-    fn restore_later(old: Vec<u8>, copy: &[&str]) {
+    /// A new file only you can read, with `data` (a stale one is replaced).
+    fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let file = std::env::temp_dir().join(format!("localflow-clipboard-{}-{nanos}", std::process::id()));
-        let saved = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)
-            .and_then(|mut f| f.write_all(&old));
-        if old.is_empty() || saved.is_err() {
-            let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(path);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(data)
+    }
+
+    /// While a restore is to come, the clipboard it puts back is kept here
+    /// ("clipboard", its type in "clipboard.type") with what the paste left
+    /// on the clipboard ("clipboard.pasted"). A dictation pasted before the
+    /// restore puts back yours, not the dictation before it.
+    fn pending_file() -> PathBuf {
+        crate::paths::run_dir().join("clipboard")
+    }
+
+    /// Which paste the pending files belong to ("clipboard.token"): the
+    /// restore of a paste whose files a newer paste took over neither runs
+    /// (the newer one's might be between its copy and its keys, with the same
+    /// text) nor removes them. Each paste's token is new.
+    fn new_token() -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        format!("{}-{nanos}", std::process::id())
+    }
+
+    /// A paste that took over the pending files: if it ends before its own
+    /// restore is set up (a failed paste), they're removed, so your old
+    /// clipboard isn't left in a file.
+    struct Claim {
+        token: Option<String>,
+    }
+
+    impl Claim {
+        fn take(token: &str) -> Claim {
+            let ok = write_private(&pending_file().with_extension("token"), token.as_bytes()).is_ok();
+            Claim { token: ok.then(|| token.to_string()) }
+        }
+
+        fn none() -> Claim {
+            Claim { token: None }
+        }
+
+        /// Its restore is set up: the restore removes the files.
+        fn handed_on(mut self) {
+            self.token = None;
+        }
+    }
+
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            let file = pending_file();
+            if self.token.as_deref().is_some_and(|t| std::fs::read(file.with_extension("token")).ok().as_deref() == Some(t.as_bytes())) {
+                for ext in ["", "type", "pasted", "token"] {
+                    let _ = std::fs::remove_file(if ext.is_empty() { file.clone() } else { file.with_extension(ext) });
+                }
+            }
+        }
+    }
+
+    /// (clipboard, type) a restore still to come will put back, if `now` (the
+    /// clipboard) is what that paste left there, and it's recent.
+    fn pending_old(now: &[u8]) -> Option<(Vec<u8>, String)> {
+        let file = pending_file();
+        let pasted = file.with_extension("pasted");
+        let age = std::fs::metadata(&pasted).and_then(|m| m.modified()).ok()?.elapsed().ok()?;
+        if age > Duration::from_secs(10) || std::fs::read(&pasted).ok()? != now {
+            return None;
+        }
+        Some((std::fs::read(&file).ok()?, std::fs::read_to_string(file.with_extension("type")).ok()?))
+    }
+
+    /// Put the old clipboard back in a second, from a process of its own, so
+    /// it happens even if this one exits first; only if the clipboard (read
+    /// with `get`, a command line of fixed words) still holds `pasted`, so
+    /// your copy, or a newer paste, isn't overwritten.
+    fn restore_later(old: &[u8], old_type: &str, pasted: &[u8], token: &str, get: &str, copy: &[&str]) {
+        if old.is_empty() {
             return;
         }
+        let pending = pending_file();
+        // Without the pending files (no private run folder), the restore
+        // still runs, with no token to check: a newer paste can't take it
+        // over, but the clipboard check below still holds.
+        let tracked = crate::paths::make_run_dir().is_ok()
+            && write_private(&pending, old)
+                .and_then(|_| write_private(&pending.with_extension("type"), old_type.as_bytes()))
+                .and_then(|_| write_private(&pending.with_extension("pasted"), pasted))
+                .and_then(|_| write_private(&pending.with_extension("token"), token.as_bytes()))
+                .is_ok();
+        let token = if tracked { token } else { "" };
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let file = std::env::temp_dir().join(format!("localflow-clipboard-{}-{nanos}", std::process::id()));
+        let pasted_file = file.with_extension("pasted");
+        if write_private(&file, old).and_then(|_| write_private(&pasted_file, pasted)).is_err() {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(&pasted_file);
+            return;
+        }
+        // Only while no newer paste took the pending files over (their
+        // token; none when they couldn't be written), and only if the
+        // clipboard still holds what was pasted: compared as text, with a "."
+        // so trailing newlines count (no cmp: diffutils isn't always
+        // installed). Then the pending files go, restored or not.
+        // Under the lock a paste holds (paste_lock; flock, where it's
+        // installed), so it can't land between a newer paste's copy and its
+        // keys. The copy doesn't keep it (wl-copy stays running).
+        let script = r#"sleep 1
+old=$1 pasted=$2 pending=$3 token=$4 get=$5 lock=$6
+shift 6
+set -f
+if [ -n "$lock" ] && (: >>"$lock") 2>/dev/null; then
+    exec 9>>"$lock"
+    flock 9 2>/dev/null
+fi
+if [ -z "$token" ] || [ "$(cat "$pending.token" 2>/dev/null)" = "$token" ]; then
+    if [ "$($get 9>&-; echo .)" = "$(cat "$pasted"; echo .)" ]; then
+        "$@" <"$old" 9>&-
+    fi
+    [ -z "$token" ] || rm -f "$pending" "$pending.type" "$pending.pasted" "$pending.token"
+fi
+rm -f "$old" "$pasted""#;
         let mut cmd = command("sh");
-        cmd.arg("-c").arg(r#"sleep 1; f=$1; shift; "$@" <"$f"; rm -f "$f""#).arg("sh").arg(&file).args(copy);
+        let lock = if tracked { pending.with_extension("lock") } else { PathBuf::new() };
+        cmd.arg("-c").arg(script).arg("sh").arg(&file).arg(&pasted_file).arg(&pending).arg(token).arg(get).arg(&lock).args(copy);
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
@@ -206,7 +343,18 @@ mod linux {
         let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
 
-    pub fn paste(parts: &[Part]) -> bool {
+    /// Held while a paste sets the clipboard and presses its keys; a
+    /// restore takes it too (flock on the same file): neither lands in the
+    /// other. None without the run folder.
+    fn paste_lock() -> Option<std::fs::File> {
+        let dir = crate::paths::make_run_dir().ok()?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("clipboard.lock")).ok()?;
+        file.lock().ok()?;
+        Some(file)
+    }
+
+    pub fn paste(parts: &[Part]) -> Pasted {
+        let _lock = paste_lock();
         if wayland() {
             return paste_wayland(parts);
         }
@@ -216,12 +364,12 @@ mod linux {
             // the clipboard (what the pill then says).
             crate::paths::warn("wl-copy isn't installed (wl-clipboard, with wtype): the text is on the clipboard");
             let text: String = parts.iter().map(|p| match p { Part::Text(t) | Part::File(t) => t.as_str() }).collect();
-            if std::env::var_os("DISPLAY").is_some() && which("xclip").is_some() {
-                feed(command("xclip").args(["-selection", "clipboard"]), text.as_bytes());
-            }
-            return false;
+            let copied = std::env::var_os("DISPLAY").is_some()
+                && which("xclip").is_some()
+                && feed(command("xclip").args(["-selection", "clipboard"]), text.as_bytes());
+            return if copied { Pasted::OnClipboard } else { Pasted::No };
         }
-        if std::env::var_os("DISPLAY").is_some() { paste_x11(parts) } else { false }
+        if std::env::var_os("DISPLAY").is_some() { paste_x11(parts) } else { Pasted::No }
     }
 
     /// The focused window as Hyprland describes it (empty elsewhere).
@@ -250,10 +398,26 @@ mod linux {
         true
     }
 
-    fn paste_wayland(parts: &[Part]) -> bool {
+    fn paste_wayland(parts: &[Part]) -> Pasted {
         let types = output(command("wl-paste").arg("--list-types"), Duration::from_secs(2));
-        let old_type = types.lines().next().unwrap_or_default().to_string();
-        let old = if old_type.is_empty() { vec![] } else { bytes(command("wl-paste").args(["--no-newline", "--type", &old_type])) };
+        // A password manager's secret (KDE's marker) isn't kept: not written
+        // to a file, not put back.
+        let secret = types.lines().any(|t| t.trim() == "x-kde-passwordManagerHint");
+        let mut old_type = if secret { String::new() } else { kept_type(&types).unwrap_or_default().to_string() };
+        let mut old = if old_type.is_empty() { vec![] } else { bytes(command("wl-paste").args(["--no-newline", "--type", &old_type])) };
+        let token = new_token();
+        // What of ours the clipboard holds, and the command that reads it
+        // back (for the restore's check): the dictation before, whose restore
+        // this paste takes over, then each part pasted.
+        let mut ours: Option<(Vec<u8>, String)> = None;
+        let claim = match pending_old(&old) {
+            Some((pending, pending_type)) => {
+                ours = Some((old.clone(), format!("wl-paste --no-newline --type {old_type}")));
+                (old, old_type) = (pending, pending_type);
+                Claim::take(&token)
+            }
+            None => Claim::none(),
+        };
         let window = active_hyprland_window();
         // An XWayland window gets X11 keys: wtype's keymap doesn't reach it,
         // so its Ctrl+V arrives as another key and nothing is pasted.
@@ -263,8 +427,7 @@ mod linux {
         if unreachable_x11(&window, "the text is on the clipboard") {
             // All of it, as one text: a part at a time, only the first would stay.
             let text: String = parts.iter().map(|p| match p { Part::Text(t) | Part::File(t) => t.as_str() }).collect();
-            feed(&mut command("wl-copy"), text.as_bytes());
-            return false;
+            return if feed(&mut command("wl-copy"), text.as_bytes()) { Pasted::OnClipboard } else { Pasted::No };
         }
         if !window.app.is_empty() {
             crate::paths::info(format_args!(
@@ -275,11 +438,28 @@ mod linux {
                 if x11 { format!("xdotool {x_key}") } else { format!("wtype {}", keys.join(" ")) },
             ));
         }
+        let restore = |ours: &Option<(Vec<u8>, String)>| {
+            if let Some((pasted, get)) = ours {
+                restore_later(&old, &old_type, pasted, &token, get, &["wl-copy", "--type", &old_type]);
+            }
+        };
         for (i, part) in parts.iter().enumerate() {
-            match part {
-                Part::File(path) => feed(command("wl-copy").args(["--type", "text/uri-list"]), format!("{}\r\n", file_uri(path.as_ref())).as_bytes()),
-                Part::Text(text) => feed(&mut command("wl-copy"), text.as_bytes()),
+            let (data, get) = match part {
+                Part::File(path) => (format!("{}\r\n", file_uri(path.as_ref())).into_bytes(), "wl-paste --no-newline --type text/uri-list"),
+                Part::Text(text) => (text.as_bytes().to_vec(), "wl-paste --no-newline"),
             };
+            let set = match part {
+                Part::File(_) => feed(command("wl-copy").args(["--type", "text/uri-list"]), &data),
+                Part::Text(_) => feed(&mut command("wl-copy"), &data),
+            };
+            if !set {
+                // The keys would paste what was there before. If that's
+                // ours, yours still goes back.
+                restore(&ours);
+                claim.handed_on();
+                return if i == 0 { Pasted::No } else { Pasted::Partly };
+            }
+            ours = Some((data, get.to_string()));
             sleep(50);
             let sent = if x11 {
                 quiet(command("xdotool").args(["key", "--clearmodifiers", x_key]))
@@ -287,48 +467,78 @@ mod linux {
                 quiet(command("wtype").args(keys))
             };
             if !sent {
-                return false;
+                return Pasted::OnClipboard;
             }
             if i + 1 < parts.len() {
                 sleep(300); // let the app read the clipboard before it changes
             }
         }
-        if !old_type.is_empty() {
-            restore_later(old, &["wl-copy", "--type", &old_type]);
-        }
-        true
+        restore(&ours);
+        claim.handed_on();
+        Pasted::Yes
     }
 
-    fn paste_x11(parts: &[Part]) -> bool {
-        let (copy, get, copy_file): (&[&str], &[&str], &[&str]) = if which("xclip").is_some() {
-            (&["xclip", "-selection", "clipboard", "-in"], &["xclip", "-selection", "clipboard", "-out"],
+    fn paste_x11(parts: &[Part]) -> Pasted {
+        let (copy, get, copy_file): (&[&str], &str, &[&str]) = if which("xclip").is_some() {
+            (&["xclip", "-selection", "clipboard", "-in"], "xclip -selection clipboard -out",
              &["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-in"])
         } else if which("xsel").is_some() {
             // xsel can't label the type: file references go in as text
-            (&["xsel", "--clipboard", "--input"], &["xsel", "--clipboard", "--output"], &[])
+            (&["xsel", "--clipboard", "--input"], "xsel --clipboard --output", &[])
         } else {
-            return false;
+            return Pasted::No;
         };
-        let old = bytes(command(get[0]).args(&get[1..]));
+        let words: Vec<&str> = get.split(' ').collect();
+        let mut old = bytes(command(words[0]).args(&words[1..]));
+        let token = new_token();
+        // What of ours the clipboard holds, and the command that reads it
+        // back, as in paste_wayland.
+        let mut ours: Option<(Vec<u8>, &str)> = None;
+        let claim = match pending_old(&old) {
+            Some((pending, _)) => {
+                ours = Some((std::mem::replace(&mut old, pending), get));
+                Claim::take(&token)
+            }
+            None => Claim::none(),
+        };
+        let restore = |ours: &Option<(Vec<u8>, &str)>| {
+            if let Some((pasted, pasted_get)) = ours {
+                restore_later(&old, "", pasted, &token, pasted_get, copy);
+            }
+        };
         let class = output(command("xdotool").args(["getactivewindow", "getwindowclassname"]), Duration::from_secs(2));
         let key = x11_key(class.trim(), &[]);
         for (i, part) in parts.iter().enumerate() {
-            match part {
+            let (data, set) = match part {
                 Part::File(path) if !copy_file.is_empty() => {
-                    feed(command(copy_file[0]).args(&copy_file[1..]), format!("{}\r\n", file_uri(path.as_ref())).as_bytes())
+                    let data = format!("{}\r\n", file_uri(path.as_ref())).into_bytes();
+                    let set = feed(command(copy_file[0]).args(&copy_file[1..]), &data);
+                    ((data, "xclip -selection clipboard -t text/uri-list -out"), set)
                 }
-                Part::File(text) | Part::Text(text) => feed(command(copy[0]).args(&copy[1..]), text.as_bytes()),
+                Part::File(text) | Part::Text(text) => {
+                    let set = feed(command(copy[0]).args(&copy[1..]), text.as_bytes());
+                    ((text.as_bytes().to_vec(), get), set)
+                }
             };
+            if !set {
+                // The keys would paste what was there before. If that's
+                // ours, yours still goes back.
+                restore(&ours);
+                claim.handed_on();
+                return if i == 0 { Pasted::No } else { Pasted::Partly };
+            }
+            ours = Some(data);
             sleep(50);
             if !quiet(command("xdotool").args(["key", "--clearmodifiers", key])) {
-                return false;
+                return Pasted::OnClipboard;
             }
             if i + 1 < parts.len() {
                 sleep(300);
             }
         }
-        restore_later(old, copy);
-        true
+        restore(&ours);
+        claim.handed_on();
+        Pasted::Yes
     }
 
     pub fn press_key(key: Key) -> bool {
@@ -385,21 +595,6 @@ mod linux {
         }
         feed(command("xsel").args(["--clipboard", "--input"]), text.as_bytes())
     }
-
-    pub fn clipboard_set_file(path: &std::path::Path) -> bool {
-        let uri = format!("{}\r\n", file_uri(path));
-        let set = if wayland() {
-            feed(command("wl-copy").args(["--type", "text/uri-list"]), uri.as_bytes())
-        } else {
-            feed(command("xclip").args(["-selection", "clipboard", "-t", "text/uri-list", "-in"]), uri.as_bytes())
-        };
-        let types = if wayland() {
-            output(command("wl-paste").arg("--list-types"), Duration::from_secs(2))
-        } else {
-            output(command("xclip").args(["-selection", "clipboard", "-t", "TARGETS", "-out"]), Duration::from_secs(2))
-        };
-        set && types.lines().any(|t| t.trim() == "text/uri-list")
-    }
 }
 
 #[cfg(test)]
@@ -444,5 +639,21 @@ mod tests {
             assert_eq!(wayland_keys(class, &tags(&["terminal*"]))[3], "v", "{class}");
             assert_eq!(x11_key(class, &tags(&["terminal*"])), "ctrl+v", "{class}");
         }
+    }
+
+    #[test]
+    fn clipboard_type_kept() {
+        // Firefox: HTML first, then plain text.
+        let firefox = "text/html\ntext/_moz_htmlcontext\ntext/plain;charset=utf-8\ntext/plain\nUTF8_STRING\n";
+        assert_eq!(kept_type(firefox), Some("text/plain;charset=utf-8"));
+        assert_eq!(kept_type("text/html\nTEXT\nSTRING\n"), Some("TEXT"));
+        assert_eq!(kept_type("text/html\nimage/png\ntext/plain\n"), Some("image/png"));
+        assert_eq!(kept_type("x-special/gnome-copied-files\ntext/uri-list\n"), Some("x-special/gnome-copied-files"));
+        // Dolphin's and Nautilus's copied files stay files, not their paths as text.
+        assert_eq!(kept_type("text/uri-list\ntext/plain;charset=utf-8\ntext/plain\n"), Some("text/uri-list"));
+        assert_eq!(kept_type("text/plain\nx-special/gnome-copied-files\ntext/uri-list\n"), Some("x-special/gnome-copied-files"));
+        // A link copied in a browser stays text.
+        assert_eq!(kept_type("text/html\ntext/uri-list\ntext/plain\n"), Some("text/plain"));
+        assert_eq!(kept_type(""), None);
     }
 }

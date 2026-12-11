@@ -1,16 +1,16 @@
-//! The clipboard round trip the self-test does: text with unicode and
-//! newlines, then a file; your clipboard is put back after.
+//! A clipboard round trip, like the self-test's: text with unicode and
+//! newlines; your clipboard is put back after.
 
-use localflow_desktop::paste::{clipboard_get, clipboard_set, clipboard_set_file};
+use localflow_desktop::paste::{clipboard_get, clipboard_set};
 
 fn main() {
     let old = clipboard_get();
     let sample = "localflow ✓ test\nline two";
     let set = clipboard_set(sample);
-    let got = clipboard_get();
-    let file = clipboard_set_file(std::path::Path::new(file!()));
+    // Windows keeps "\r\n" line endings.
+    let got = clipboard_get().map(|t| t.replace("\r\n", "\n"));
     if let Some(old) = old {
         clipboard_set(&old);
     }
-    println!("set {set}, read back the same: {}, file: {file}", got.as_deref() == Some(sample));
+    println!("set {set}, read back the same: {}", got.as_deref() == Some(sample));
 }

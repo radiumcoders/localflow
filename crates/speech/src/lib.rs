@@ -21,12 +21,11 @@ mod recorder;
 mod transcript;
 
 use std::fmt;
-use std::path::PathBuf;
 
 pub use audio::{RATE, level, read_wav, resample, wav_bytes};
 pub use engine::{Engine, Gpu, Options, SpeechConfig, gpu, transcribe};
 pub use recorder::{Microphone, Recorder, microphones};
-pub use transcript::{QUIET_DROP_DB, Segment, Transcript, loops};
+pub use transcript::{Segment, Transcript, loops};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error(pub String);
@@ -43,19 +42,4 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error(msg.into()))
-}
-
-/// Where a dictation's per-session files go (the last dictation, markers
-/// between `localflow start` and `stop`): private, cleared at logout on Linux.
-pub fn run_dir() -> PathBuf {
-    let base = if cfg!(target_os = "linux") {
-        std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::temp_dir()
-    };
-    base.join("localflow-dictate")
 }

@@ -61,22 +61,6 @@ impl Default for SpeechConfig {
 }
 
 impl SpeechConfig {
-    /// From LOCALFLOW_SPEECH_MODEL (an id or a file) and LOCALFLOW_SPEECH_GPU
-    /// (on/off, default on), read through `get` (the environment, or the env file too).
-    pub fn from_vars(get: &dyn Fn(&str) -> Option<String>) -> SpeechConfig {
-        let var = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        SpeechConfig {
-            model: var("LOCALFLOW_SPEECH_MODEL"),
-            use_gpu: match var("LOCALFLOW_SPEECH_GPU").as_deref().map(str::to_lowercase).as_deref() {
-                Some("0" | "off" | "false" | "no" | "cpu") => false,
-                Some(_) => true,
-                None => GPU_DEFAULT,
-            },
-            vocabulary: Vec::new(),
-            threads: 0,
-        }
-    }
-
     /// The model file this config uses, and its catalog entry (None for a
     /// file named by path).
     pub fn model_file(&self) -> (std::path::PathBuf, Option<&'static Model>) {
@@ -117,7 +101,7 @@ pub fn transcribe(samples: &[i16], cfg: &SpeechConfig) -> Result<Transcript> {
 /// Base don't: primed with "Claude, Omarchy, ...", Base heard "Please call
 /// Omarchy, please call Omarchy" for "Please call mom tomorrow at five".
 /// Small and up stay right with it.
-pub fn primes_well(id: &str) -> bool {
+fn primes_well(id: &str) -> bool {
     !(id.starts_with("tiny") || id.starts_with("base"))
 }
 
@@ -435,23 +419,14 @@ mod tests {
     }
 
     #[test]
-    fn config_from_vars() {
-        let vars = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
-        };
-        let c = SpeechConfig::from_vars(&vars(&[]));
-        assert!(c.model.is_none() && c.use_gpu);
-        assert_eq!(c.model_file().1.unwrap().id, models::DEFAULT);
-        let c = SpeechConfig::from_vars(&vars(&[
-            ("LOCALFLOW_SPEECH_MODEL", "base.en"),
-            ("LOCALFLOW_SPEECH_GPU", "off"),
-        ]));
-        assert_eq!(c.model.as_deref(), Some("base.en"));
-        assert!(!c.use_gpu);
+    fn config_model() {
+        let with = |model: Option<&str>| SpeechConfig { model: model.map(String::from), ..Default::default() };
+        assert_eq!(with(None).model_file().1.unwrap().id, models::DEFAULT);
+        let c = with(Some("base.en"));
         assert_eq!(c.model_file().1.unwrap().id, "base.en");
         assert_eq!(c.unknown_model(), None);
         // A name that's no model: the default, and the name to say so with.
-        let c = SpeechConfig::from_vars(&vars(&[("LOCALFLOW_SPEECH_MODEL", "bogus")]));
+        let c = with(Some("bogus"));
         assert_eq!(c.unknown_model().map(|(name, used)| (name, used.id)), Some(("bogus", models::DEFAULT)));
     }
 

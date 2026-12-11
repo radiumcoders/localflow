@@ -1,7 +1,6 @@
 //! macOS: the frontmost app and its window title, the clipboard and paste
-//! keys, the keyboard tap for the hotkey, and the focused text box through
-//! the Accessibility API. The keys and the window title need the
-//! Accessibility permission (System Settings > Privacy & Security).
+//! keys, and the keyboard tap for the hotkey. The keys and the window title
+//! need the Accessibility permission (System Settings > Privacy & Security).
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -9,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -26,7 +25,9 @@ use localflow_core::Part;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 
+use crate::handoff;
 use crate::hotkey::HotkeyEvent;
+use crate::paste::Pasted;
 use crate::target::Window;
 
 type AXUIElementRef = *mut c_void;
@@ -36,10 +37,7 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
-    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
-    fn AXUIElementSetAttributeValue(element: AXUIElementRef, attribute: CFStringRef, value: CFTypeRef) -> i32;
-    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
 }
@@ -119,44 +117,6 @@ pub fn focused_window() -> Window {
             CFRelease(element);
         }
         Window { app: ns_text(bundle as *const c_void), title, pid: Some(pid as u32), tags: vec![], xwayland: false }
-    }
-}
-
-static MANUAL: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-
-/// (pid, text) of the focused text box.
-pub fn focused_text() -> Option<(u32, String)> {
-    unsafe {
-        let system = AXUIElementCreateSystemWide();
-        let element = ax_copy(system, "AXFocusedUIElement");
-        let mut found = None;
-        if !element.is_null() {
-            let mut pid = 0;
-            AXUIElementGetPid(element as AXUIElementRef, &mut pid);
-            let mut asked = MANUAL.lock().unwrap();
-            if !asked.contains(&pid) {
-                // Electron apps (Cursor, Slack...) only fill in their tree when asked.
-                asked.push(pid);
-                let app = AXUIElementCreateApplication(pid);
-                if !app.is_null() {
-                    let attr = CFString::new("AXManualAccessibility");
-                    AXUIElementSetAttributeValue(app, attr.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
-                    CFRelease(app);
-                }
-            }
-            let value = ax_copy(element as AXUIElementRef, "AXValue");
-            if !value.is_null() {
-                if is_string(value) {
-                    found = Some((pid as u32, ns_text(value)));
-                }
-                CFRelease(value);
-            }
-            CFRelease(element);
-        }
-        if !system.is_null() {
-            CFRelease(system);
-        }
-        found
     }
 }
 
@@ -262,46 +222,101 @@ fn copy_file(path: &Path) -> bool {
     }
 }
 
-pub fn clipboard_set_file(path: &Path) -> bool {
-    copy_file(path) && unsafe {
+/// Goes up with each change to the clipboard, by any app.
+fn change_count() -> isize {
+    unsafe {
         let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-        let kind = CFString::new("public.file-url");
-        let types: *mut AnyObject = msg_send![board, types];
-        let has: bool = msg_send![types, containsObject: kind.as_concrete_TypeRef() as *mut AnyObject];
-        has
+        msg_send![board, changeCount]
     }
 }
 
-pub fn paste(parts: &[Part]) -> bool {
-    let old = pbpaste();
+/// A password manager's secret (nspasteboard.org's marker): not kept, so
+/// not written to disk or put back.
+fn concealed() -> bool {
+    let marker = CFString::new("org.nspasteboard.ConcealedType");
+    unsafe {
+        let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        let types: *mut AnyObject = msg_send![board, types];
+        !types.is_null() && msg_send![types, containsObject: marker.as_concrete_TypeRef() as *mut AnyObject]
+    }
+}
+
+/// What's on the clipboard (its text, `now`), to tell later whether it
+/// changed: the text, or (none: files, a picture) the change count.
+fn left_of(now: Vec<u8>) -> Vec<u8> {
+    if now.is_empty() { format!("\0{}", change_count()).into_bytes() } else { now }
+}
+
+/// Put your clipboard's text back in a second, if the clipboard still holds
+/// what the paste `left` and no newer paste took the restore over (as on
+/// Windows: handoff.rs). Only its text: pbpaste reads nothing else, so a
+/// picture or files you'd copied stay replaced by what was pasted.
+fn restore_later(old: Vec<u8>, left_then: Vec<u8>, token: String, tracked: bool) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let _lock = handoff::lock();
+        if !tracked || handoff::ours(&token) {
+            if left_of(pbpaste()) == left_then {
+                pbcopy(&old);
+            }
+            if tracked {
+                handoff::clear(&token);
+            }
+        }
+    });
+}
+
+pub fn paste(parts: &[Part]) -> Pasted {
     if !trusted() {
         // Key presses would be dropped silently: leave the text on the clipboard.
         let text: String = parts.iter().map(|p| match p { Part::Text(t) | Part::File(t) => t.as_str() }).collect();
-        pbcopy(text.as_bytes());
-        return false;
+        return if pbcopy(text.as_bytes()) { Pasted::OnClipboard } else { Pasted::No };
     }
+    let _lock = handoff::lock();
+    let token = handoff::new_token();
+    let before = change_count();
+    // Yours: on the clipboard now, or, while an earlier paste's restore is
+    // still to come and the clipboard holds what it left, what that one
+    // would have put back.
+    let now = if concealed() { vec![] } else { pbpaste() };
+    let earlier = handoff::take_over(&left_of(now.clone()), &token);
+    let took_over = earlier.is_some();
+    let old = earlier.unwrap_or(now);
     wait_for_modifiers();
+    let mut pasted = Pasted::Yes;
     for (i, part) in parts.iter().enumerate() {
-        match part {
+        let set = match part {
             Part::File(path) => copy_file(Path::new(path)),
             Part::Text(text) => pbcopy(text.as_bytes()),
         };
+        if !set {
+            // Cmd+V would paste what was there before.
+            pasted = if i == 0 { Pasted::No } else { Pasted::Partly };
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
         key(9, CMD); // v
         if i + 1 < parts.len() {
             std::thread::sleep(Duration::from_millis(300)); // let the app read the clipboard before it changes
         }
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(1));
-        pbcopy(&old);
-    });
-    true
+    // Yours goes back if the paste changed the clipboard, or it holds an
+    // earlier paste's. An empty one (no text) is left alone: what was pasted
+    // stays, to paste again.
+    if (took_over || change_count() != before) && !old.is_empty() {
+        let left = left_of(pbpaste());
+        let tracked = handoff::hand_over(&old, &left, &token);
+        restore_later(old, left, token, tracked);
+    } else if took_over {
+        handoff::clear(&token);
+    }
+    pasted
 }
 
 pub fn selected_text() -> Vec<String> {
     // Wait for the learn key's modifiers to be let go, or the copy is Option+Shift+Cmd+C.
     wait_for_modifiers();
+    let _lock = handoff::lock(); // a paste's restore can't land in the middle
     let old = pbpaste();
     key(8, CMD); // c
     std::thread::sleep(Duration::from_millis(250));
