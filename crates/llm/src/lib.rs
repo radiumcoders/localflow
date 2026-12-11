@@ -64,16 +64,22 @@ fn unpack() -> Result<PathBuf, String> {
         ("liblocalflow_llm", "so")
     };
     let dir = lib_dir();
-    let path = dir.join(format!("{prefix}-{:016x}.{ext}", hash.finish()));
-    if path.exists() {
+    let name = format!("{prefix}-{:016x}.{ext}", hash.finish());
+    let path = dir.join(&name);
+    // A file cut short (a full disk, a crash) is written again, not loaded.
+    let whole = || std::fs::metadata(&path).is_ok_and(|m| m.len() == unpacked_size());
+    if whole() {
         return Ok(path);
     }
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     std::fs::create_dir_all(&dir).map_err(io)?;
     for old in std::fs::read_dir(&dir).map_err(io)?.flatten() {
-        let name = old.file_name().to_string_lossy().into_owned();
-        // Not another process's copy still being written (.tmp).
-        if name.starts_with(prefix) && !name.ends_with(".tmp") {
+        let old_name = old.file_name().to_string_lossy().into_owned();
+        // Not ours (another process may have just put it in place, or be
+        // loading it), and not another process's copy still being written
+        // (.tmp), unless that one was left behind long ago.
+        let stale = || old.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+        if old_name.starts_with(prefix) && old_name != name && (!old_name.ends_with(".tmp") || stale()) {
             let _ = std::fs::remove_file(old.path());
         }
     }
@@ -82,11 +88,16 @@ fn unpack() -> Result<PathBuf, String> {
     std::fs::write(&tmp, bytes).map_err(io)?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
-        if !path.exists() {
+        if !whole() {
             return Err(io(e)); // (another process wrote it first: use theirs)
         }
     }
     Ok(path)
+}
+
+/// The library's size unpacked, as build.rs packed it.
+fn unpacked_size() -> u64 {
+    env!("LOCALFLOW_LLM_SIZE").parse().unwrap_or(0)
 }
 
 fn lib() -> Result<&'static Lib, String> {
@@ -168,5 +179,15 @@ impl Model {
 impl Drop for Model {
     fn drop(&mut self) {
         unsafe { (self.lib.free)(self.ptr) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpacked_size_is_the_library_size() {
+        assert_eq!(unpacked_size(), zstd::decode_all(PACKED).unwrap().len() as u64);
     }
 }

@@ -48,5 +48,7 @@ fn main() {
     let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     // Mostly GPU shaders, which compress well.
     let packed = zstd::encode_all(&bytes[..], 19).unwrap();
+    // Its size, to tell a copy on disk that was cut short (src/lib.rs).
+    println!("cargo:rustc-env=LOCALFLOW_LLM_SIZE={}", bytes.len());
     std::fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("llm.zst"), packed).unwrap();
 }
